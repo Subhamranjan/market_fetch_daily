@@ -533,6 +533,64 @@
             }
         }
 
+        function formatBytes(bytes) {
+            if (bytes < 1024) return bytes + " B";
+            if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
+            return (bytes / (1024 * 1024)).toFixed(2) + " MB";
+        }
+
+        async function readResponseWithProgress(response, prefix, label = "Downloading") {
+            const progress = document.getElementById(prefix + "Progress");
+            const text = document.getElementById(prefix + "ProgressText");
+            const pct = document.getElementById(prefix + "ProgressPct");
+            const wrap = document.getElementById(prefix + "ProgressWrap");
+
+            wrap.hidden = false;
+
+            const total = Number(response.headers.get("Content-Length")) || 0;
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder("utf-8");
+
+            let received = 0;
+            let result = "";
+
+            while (true) {
+                const {done, value} = await reader.read();
+
+                if (done) break;
+
+                received += value.length;
+                result += decoder.decode(value, {stream: true});
+
+                if (total > 0) {
+                    const percentage = Math.min(100, Math.round(received / total * 100));
+
+                    progress.max = 100;
+                    progress.value = percentage;
+                    pct.textContent = percentage + "%";
+
+                    text.textContent =
+                        `${label}: ${formatBytes(received)} / ${formatBytes(total)}`;
+                } else {
+                    // Content-Length is missing: show downloaded bytes,
+                    // but don't display a misleading percentage.
+                    progress.removeAttribute("value");
+                    pct.textContent = formatBytes(received);
+                    text.textContent = `${label}: ${formatBytes(received)} received`;
+                }
+            }
+
+            result += decoder.decode();
+
+            // The response has finished downloading.
+            progress.max = 100;
+            progress.value = 100;
+            pct.textContent = "100%";
+            text.textContent = `Downloaded ${formatBytes(received)}`;
+
+            return result;
+        }
+
         function addChangeColumns(rows, minDate) {
             if (!rows || rows.length < 2) return rows;
 
@@ -998,7 +1056,7 @@
             const interval = document.getElementById("hInterval").value;
 
             if (!names.length) {
-                return hStatus("Enter index symbols or select at least one index.", true);
+                return hStatus("Select at least one index.", true);
             }
 
             if (!f || !t) {
@@ -1014,7 +1072,6 @@
 
             const failed = [];
             const warnings = [];
-
             const fetchFrom = shiftISO(f, -10);
 
             updateDownloadProgress("h", 0, names.length, "Preparing downloads...");
@@ -1022,28 +1079,19 @@
             for (let i = 0; i < names.length; i++) {
                 const n = names[i];
 
-                hStatus(
-                    `Downloading ${i + 1}/${names.length}: ${n} (${interval})...`
-                );
-
-                updateDownloadProgress("h", i, names.length, `Downloading ${n}...`);
+                hStatus(`Downloading ${i + 1}/${names.length}: ${n} (${interval})...`);
 
                 try {
                     const url = "/history?index=" + encodeURIComponent(n.toUpperCase())
-                        + "&from=" + encodeURIComponent(
-                            fetchFrom.split("-").reverse().join("-")
-                        )
-                        + "&to=" + encodeURIComponent(
-                            t.split("-").reverse().join("-")
-                        )
+                        + "&from=" + encodeURIComponent(fetchFrom.split("-").reverse().join("-"))
+                        + "&to=" + encodeURIComponent(t.split("-").reverse().join("-"))
                         + "&interval=" + encodeURIComponent(interval);
 
                     const response = await fetch(url);
 
                     if (!response.ok) {
                         throw new Error(
-                            (await response.text()).slice(0, 200)
-                            || "HTTP " + response.status
+                            (await response.text()).slice(0, 200) || "HTTP " + response.status
                         );
                     }
 
@@ -1064,14 +1112,19 @@
 
                     HDATA[n] = rows;
 
-                    finishH(
-                        `Downloaded ${Object.keys(HDATA).length}/${names.length}...`
-                    );
+                    finishH(`Downloaded ${Object.keys(HDATA).length}/${names.length}...`);
 
                 } catch (e) {
                     failed.push(n + ": " + e.message);
-                    updateDownloadProgress("h", i + 1, names.length);
                 }
+
+                // Update after every index, successful or failed.
+                updateDownloadProgress(
+                    "h",
+                    i + 1,
+                    names.length,
+                    i + 1 < names.length ? "Preparing next index..." : "Finishing..."
+                );
             }
 
             const ok = Object.keys(HDATA).length;
@@ -1082,6 +1135,8 @@
                 (warnings.length ? " Warnings: " + warnings.join("; ") : ""),
                 ok === 0
             );
+
+            updateDownloadProgress("h", names.length, names.length, "Completed");
         }
         const findIndexRow = (rows, name) => {
             const i = rows[0].findIndex(h => colName(h) === "index_name");
@@ -1092,70 +1147,74 @@
             const names = historyIndexNames();
 
             if (!names.length) {
-                return hStatus(
-                    "Enter index symbols or select at least one index.",
-                    true
-                );
+                return hStatus("Select at least one index.", true);
             }
 
             const interval = document.getElementById("hInterval").value;
 
-            // Daily data currently comes from the NSE daily CSV.
+            clearH();
+            finishH("Starting today's downloads...");
+
+            const failed = [];
+            const missing = [];
+
+            updateDownloadProgress("h", 0, names.length, "Preparing downloads...");
+
+            // Daily data comes from the NSE daily CSV.
             if (interval === "1d") {
                 let rows;
 
                 try {
                     rows = await dailyRowsFor();
                 } catch (e) {
-                    return hStatus(e.message, true);
+                    hStatus(e.message, true);
+                    updateDownloadProgress("h", 0, names.length, "Failed");
+                    return;
                 }
-
-                const missing = [];
-
-                clearH();
 
                 let date = "";
 
-                for (const n of names) {
-                    const hit = findIndexRow(rows, n);
+                for (let i = 0; i < names.length; i++) {
+                    const n = names[i];
 
-                    if (!hit) {
-                        missing.push(n);
-                        continue;
+                    try {
+                        const hit = findIndexRow(rows, n);
+
+                        if (!hit) {
+                            missing.push(n);
+                        } else {
+                            const standardized = addChangeColumns([rows[0], hit]);
+
+                            date = standardized[1][0];
+                            HDATA[n] = standardized;
+                        }
+                    } catch (e) {
+                        failed.push(n + ": " + e.message);
                     }
 
-                    const singleIndexRows = [rows[0], hit];
-                    const standardized = addChangeColumns(singleIndexRows);
-
-                    date = standardized[1][0];
-
-                    HDATA[n] = standardized;
+                    updateDownloadProgress(
+                        "h",
+                        i + 1,
+                        names.length,
+                        i + 1 < names.length ? "Processing next index..." : "Finishing..."
+                    );
                 }
 
                 const count = Object.keys(HDATA).length;
 
-                if (count > 0) {
-                    hView = names.find(n => HDATA[n]) || Object.keys(HDATA)[0];
-                }
-
                 finishH(
                     `Loaded ${date || ""} for ${count}/${names.length} indices.` +
-                    (missing.length ? " Missing: " + missing.join(", ") : ""),
+                    (missing.length ? " Missing: " + missing.join(", ") : "") +
+                    (failed.length ? " Failed: " + failed.join("; ") : ""),
                     count === 0
                 );
 
+                updateDownloadProgress("h", names.length, names.length, "Completed");
                 return;
             }
 
-            // Intraday data: use the history endpoint.
+            // Intraday data.
             const today = isoDate(new Date());
-
-            const failed = [];
-
-            clearH();
-            finishH("Starting today's intraday downloads...");
-
-            updateDownloadProgress("h", 0, names.length, "Preparing downloads...");
 
             for (let i = 0; i < names.length; i++) {
                 const n = names[i];
@@ -1163,7 +1222,6 @@
                 hStatus(
                     `Downloading ${i + 1}/${names.length}: ${n} (${interval} minutes)...`
                 );
-                updateDownloadProgress("h", i, names.length, `Downloading ${n}...`);
 
                 try {
                     const url = "/history?index=" + encodeURIComponent(n)
@@ -1175,8 +1233,7 @@
 
                     if (!response.ok) {
                         throw new Error(
-                            (await response.text()).slice(0, 200)
-                            || "HTTP " + response.status
+                            (await response.text()).slice(0, 200) || "HTTP " + response.status
                         );
                     }
 
@@ -1190,14 +1247,19 @@
 
                     HDATA[n] = rows;
 
-                    finishH(
-                        `Downloaded ${Object.keys(HDATA).length}/${names.length}...`
-                    );
+                    finishH(`Downloaded ${Object.keys(HDATA).length}/${names.length}...`);
 
                 } catch (e) {
                     failed.push(n + ": " + e.message);
-                    updateDownloadProgress("h", i + 1, names.length);
                 }
+
+                // Always advance, even when the download fails.
+                updateDownloadProgress(
+                    "h",
+                    i + 1,
+                    names.length,
+                    i + 1 < names.length ? "Preparing next index..." : "Finishing..."
+                );
             }
 
             const count = Object.keys(HDATA).length;
@@ -1207,6 +1269,8 @@
                 (failed.length ? " Failed: " + failed.join("; ") : ""),
                 count === 0
             );
+
+            updateDownloadProgress("h", names.length, names.length, "Completed");
         }
 
         const DAILY_TO_HIST = {
@@ -1389,18 +1453,14 @@
 
             wrap.hidden = false;
 
+            progress.max = 100;
+            progress.value = percentage;
+
             text.textContent = current
                 ? `${completed}/${total} completed — ${current}`
                 : `${completed}/${total} completed`;
 
             pct.textContent = percentage + "%";
-
-            // Animate while a download is in progress.
-            if (current) {
-                progress.removeAttribute("value");
-            } else {
-                progress.value = percentage;
-            }
         }
 
         function renderSTable() {
@@ -1448,21 +1508,28 @@
         // The exchange (NSE/BSE) is kept in SEXCH and added as a column to SQL, JSON and uploads.
         async function downloadStocks(tickers, from, to, interval, label, todayMode = false) {
             Object.keys(SDATA).forEach(k => delete SDATA[k]);
-            finishS("Starting " + label + " download...");
 
             const exchange = document.getElementById("sExchange").value;
-            SEXCH = exchange;   // written into the SQL / JSON / DB upload
+            SEXCH = exchange;
+
             const failed = [];
-            updateDownloadProgress("s", 0, tickers.length, "Preparing downloads...");
+
+            finishS("Starting " + label + " download...");
+
             for (let i = 0; i < tickers.length; i++) {
                 const ticker = tickers[i];
-                sStatus(`Downloading ${label} ${i + 1}/${tickers.length}: ${ticker} (${exchange})...`);
-                updateDownloadProgress("s", i, tickers.length, `Downloading ${ticker}...`);
+
+                // Reset byte progress for this stock.
+                updateDownloadProgress("s", 0, 1, "Preparing " + ticker + "...");
+
+                sStatus(`Downloading ${label}: ${ticker} (${exchange})...`);
+
                 try {
                     const url = todayMode
                         ? "/stock-today?ticker=" + encodeURIComponent(ticker) +
                         "&exchange=" + encodeURIComponent(exchange) +
                         "&interval=" + encodeURIComponent(interval)
+
                         : "/stock-history?ticker=" + encodeURIComponent(ticker) +
                         "&from=" + encodeURIComponent(from) +
                         "&to=" + encodeURIComponent(to) +
@@ -1472,20 +1539,28 @@
                     const response = await fetch(url);
 
                     if (!response.ok) {
-                        throw new Error("HTTP " + response.status + ": " + await errText(response));
+                        throw new Error(
+                            "HTTP " + response.status + ": " + await errText(response)
+                        );
                     }
 
-                    const rows = parseCSV(await response.text());
+                    // Read the response while tracking actual downloaded bytes.
+                    const csvText = await readResponseWithProgress(
+                        response,
+                        "s",
+                        ticker
+                    );
+
+                    const rows = parseCSV(csvText);
 
                     if (rows.length < 2) {
                         throw new Error("No data returned.");
                     }
 
                     SDATA[ticker] = rows;
-                    finishS(`Downloaded ${Object.keys(SDATA).length}/${tickers.length}...`);
+
                 } catch (e) {
                     failed.push(ticker + ": " + e.message);
-                    updateDownloadProgress("s", i + 1, tickers.length);
                 }
             }
 
