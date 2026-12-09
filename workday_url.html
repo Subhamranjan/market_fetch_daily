@@ -207,6 +207,51 @@
             width: 100%
         }
 
+        /* Download progress bar */
+        .download-progress {
+            margin-top: 14px;
+            margin-bottom: 14px;
+            width: 100%;
+        }
+
+        .progress-info {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 6px;
+            font-size: 13px;
+        }
+
+        .progress-info span:last-child {
+            font-weight: 600;
+        }
+
+        .download-progress progress {
+            width: 100%;
+            height: 16px;
+            border: none;
+            border-radius: 10px;
+            overflow: hidden;
+            appearance: none;
+            -webkit-appearance: none;
+        }
+
+        .download-progress progress::-webkit-progress-bar {
+            background: #e5e7eb;
+            border-radius: 10px;
+        }
+
+        .download-progress progress::-webkit-progress-value {
+            background: #2563eb;
+            border-radius: 10px;
+            transition: width 0.3s ease;
+        }
+
+        .download-progress progress::-moz-progress-bar {
+            background: #2563eb;
+            border-radius: 10px;
+        }
+
         @media(max-width:600px) {
             body {
                 margin: 12px auto
@@ -363,6 +408,13 @@
         <button onclick="loadTodayOnly()">Today only</button>
 
         <div id="hStatus" class="status"></div>
+        <div id="hProgressWrap" class="download-progress" hidden>
+            <div class="progress-info">
+                <span id="hProgressText">Waiting...</span>
+                <span id="hProgressPct">0%</span>
+            </div>
+            <progress id="hProgress" value="0" max="100"></progress>
+        </div>
 
         <!-- Downloaded data -->
         <div id="hTools" style="display:none">
@@ -435,6 +487,13 @@
         <button onclick="loadStockTodayOnly()">Today only (Selected Interval)</button>
 
         <div id="sStatus" class="status"></div>
+        <div id="sProgressWrap" class="download-progress" hidden>
+            <div class="progress-info">
+                <span id="sProgressText">Waiting...</span>
+                <span id="sProgressPct">0%</span>
+            </div>
+            <progress id="sProgress" value="0" max="100"></progress>
+        </div>
         <div id="sTools" style="display:none">
             <label style="display:inline">Show ticker <select id="sViewSel"
                     onchange="sView=this.value;renderSTable()"></select></label>
@@ -528,14 +587,14 @@
 
             // chronological order so previous close is correct
             const dk = s => {
-    const value = String(s).trim();
+                const value = String(s).trim();
 
-    let m = value.match(/^(\d{2})-(\d{2})-(\d{4})(?:[T\s].*)?$/);
-    if (m) return +(m[3] + m[2] + m[1]);
+                let m = value.match(/^(\d{2})-(\d{2})-(\d{4})(?:[T\s].*)?$/);
+                if (m) return +(m[3] + m[2] + m[1]);
 
-    m = value.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T\s].*)?$/);
-    return m ? +(m[1] + m[2] + m[3]) : NaN;
-};
+                m = value.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T\s].*)?$/);
+                return m ? +(m[1] + m[2] + m[3]) : NaN;
+            };
             const order = body.map((_, i) => i);
             if (iDate !== -1) order.sort((a, b) => dk(body[a][iDate]) - dk(body[b][iDate]) || a - b);
 
@@ -958,11 +1017,21 @@
 
             const fetchFrom = shiftISO(f, -10);
 
+            updateDownloadProgress("h", 0, names.length, "Preparing downloads...");
+
             for (let i = 0; i < names.length; i++) {
                 const n = names[i];
 
                 hStatus(
                     `Downloading ${i + 1}/${names.length}: ${n} (${interval})...`
+                );
+
+                updateDownloadProgress(
+                    "h",
+                    i,
+                    names.length,
+                    `Downloading ${n}...`
+                );
                 );
 
                 try {
@@ -1007,6 +1076,7 @@
 
                 } catch (e) {
                     failed.push(n + ": " + e.message);
+                    updateDownloadProgress("h", i + 1, names.length);
                 }
             }
 
@@ -1091,12 +1161,15 @@
             clearH();
             finishH("Starting today's intraday downloads...");
 
+            updateDownloadProgress("h", 0, names.length, "Preparing downloads...");
+
             for (let i = 0; i < names.length; i++) {
                 const n = names[i];
 
                 hStatus(
                     `Downloading ${i + 1}/${names.length}: ${n} (${interval} minutes)...`
                 );
+                updateDownloadProgress("h", i, names.length, `Downloading ${n}...`);
 
                 try {
                     const url = "/history?index=" + encodeURIComponent(n)
@@ -1129,6 +1202,7 @@
 
                 } catch (e) {
                     failed.push(n + ": " + e.message);
+                    updateDownloadProgress("h", i + 1, names.length);
                 }
             }
 
@@ -1237,53 +1311,53 @@
             return v;
         }
 
-          function uploadPayload(p) {
-    const source = DATA[p];
-    if (!source) return [];
+        function uploadPayload(p) {
+            const source = DATA[p];
+            if (!source) return [];
 
-    const jobs = [];
+            const jobs = [];
 
-    if (p === "d") {
-        const rows = document.getElementById("dOnly").checked
-            ? onlySelected(source)
-            : source;
+            if (p === "d") {
+                const rows = document.getElementById("dOnly").checked
+                    ? onlySelected(source)
+                    : source;
 
-        if (rows.length < 2) return [];
+                if (rows.length < 2) return [];
 
-        jobs.push({
-            kind: "daily_indices",
-            exchange: "NSE",
-            timeframe: "1d",
-            columns: rows[0],
-            rows: rows.slice(1).map(r => r.map(cellValue))
-        });
+                jobs.push({
+                    kind: "daily_indices",
+                    exchange: "NSE",
+                    timeframe: "1d",
+                    columns: rows[0],
+                    rows: rows.slice(1).map(r => r.map(cellValue))
+                });
 
-    } else {
-        for (const [name, data] of Object.entries(source)) {
-            if (!data || data.length < 2) continue;
+            } else {
+                for (const [name, data] of Object.entries(source)) {
+                    if (!data || data.length < 2) continue;
 
-            const ticker = String(name).trim().toUpperCase();
+                    const ticker = String(name).trim().toUpperCase();
 
-            jobs.push({
-                kind: p === "h" ? "index" : "stock",
-                ticker: ticker,
-                exchange: p === "h" ? "NSE" : SEXCH,
-                timeframe: p === "h"
-                    ? (document.getElementById("hInterval").value === "1d"
-                        ? "1d"
-                        : document.getElementById("hInterval").value + "m")
-                    : (document.getElementById("sInterval").value === "1d"
-                        ? "1d"
-                        : document.getElementById("sInterval").value + "m"),
-                columns: data[0],
-                rows: data.slice(1).map(r => r.map(cellValue))
-            });
+                    jobs.push({
+                        kind: p === "h" ? "index" : "stock",
+                        ticker: ticker,
+                        exchange: p === "h" ? "NSE" : SEXCH,
+                        timeframe: p === "h"
+                            ? (document.getElementById("hInterval").value === "1d"
+                                ? "1d"
+                                : document.getElementById("hInterval").value + "m")
+                            : (document.getElementById("sInterval").value === "1d"
+                                ? "1d"
+                                : document.getElementById("sInterval").value + "m"),
+                        columns: data[0],
+                        rows: data.slice(1).map(r => r.map(cellValue))
+                    });
+                }
+            }
+
+            console.log("UPLOAD JOBS:", jobs);
+            return jobs;
         }
-    }
-
-    console.log("UPLOAD JOBS:", jobs);
-    return jobs;
-}
 
         async function uploadDB(p) {
             const st = document.getElementById(p === "d" ? "status" : p + "Status");
@@ -1308,6 +1382,33 @@
 
         const SDATA = {}; let sView = null; let SEXCH = "NSE";
         const sStatus = (msg, isErr = false) => {const e = document.getElementById("sStatus"); e.className = "status" + (isErr ? " err" : ""); e.textContent = msg;};
+
+        function updateDownloadProgress(prefix, completed, total, current = "") {
+            const wrap = document.getElementById(prefix + "ProgressWrap");
+            const progress = document.getElementById(prefix + "Progress");
+            const text = document.getElementById(prefix + "ProgressText");
+            const pct = document.getElementById(prefix + "ProgressPct");
+
+            const percentage = total > 0
+                ? Math.round((completed / total) * 100)
+                : 0;
+
+            wrap.hidden = false;
+
+            text.textContent = current
+                ? `${completed}/${total} completed — ${current}`
+                : `${completed}/${total} completed`;
+
+            pct.textContent = percentage + "%";
+
+            // Animate while a download is in progress.
+            if (current) {
+                progress.removeAttribute("value");
+            } else {
+                progress.value = percentage;
+            }
+        }
+
         function renderSTable() {
             const w = document.getElementById("sWrap");
             if (!sView || !SDATA[sView]) {w.style.display = "none"; return;}
@@ -1358,11 +1459,11 @@
             const exchange = document.getElementById("sExchange").value;
             SEXCH = exchange;   // written into the SQL / JSON / DB upload
             const failed = [];
-
+            updateDownloadProgress("s", 0, tickers.length, "Preparing downloads...");
             for (let i = 0; i < tickers.length; i++) {
                 const ticker = tickers[i];
                 sStatus(`Downloading ${label} ${i + 1}/${tickers.length}: ${ticker} (${exchange})...`);
-
+                updateDownloadProgress("s", i, tickers.length, `Downloading ${ticker}...`);
                 try {
                     const url = todayMode
                         ? "/stock-today?ticker=" + encodeURIComponent(ticker) +
@@ -1390,6 +1491,7 @@
                     finishS(`Downloaded ${Object.keys(SDATA).length}/${tickers.length}...`);
                 } catch (e) {
                     failed.push(ticker + ": " + e.message);
+                    updateDownloadProgress("s", i + 1, tickers.length);
                 }
             }
 
