@@ -1,1 +1,0 @@
-# market_fetch_daily
