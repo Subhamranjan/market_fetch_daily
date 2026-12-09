@@ -9,8 +9,10 @@ __pycache__/
 .venv/
 venv/
 
-# Generated cache
+# Generated data
+dhan_master.csv
 valuation_cache.json
+workday_url.html
 
 # Backup files
 *.backup
@@ -21,12 +23,3 @@ valuation_cache.json
 # Editors
 .vscode/
 .idea/
-dhan_master.csv
-valuation_cache.json
-workday_url.html
-__pycache__/
-dhan_master.csv
-valuation_cache.json
-workday_url.html
-__pycache__/
-workday_url.html
