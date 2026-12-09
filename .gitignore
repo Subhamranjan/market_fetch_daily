@@ -12,7 +12,6 @@ venv/
 # Generated data
 dhan_master.csv
 valuation_cache.json
-workday_url.html
 
 # Backup files
 *.backup
