@@ -1,0 +1,23 @@
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Generated cache
+valuation_cache.json
+
+# Backup files
+*.backup
+
+# Logs
+*.log
+
+# Editors
+.vscode/
+.idea/

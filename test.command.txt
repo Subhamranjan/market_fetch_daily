@@ -1,0 +1,157 @@
+CREATE TABLE IF NOT EXISTS "reliance_daily_nse" (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    ticker VARCHAR(50) NOT NULL,
+    exchange VARCHAR(10) NOT NULL CHECK (exchange IN ('NSE', 'BSE')),
+    date DATE NOT NULL,
+    open NUMERIC(12, 2),
+    high NUMERIC(12, 2),
+    low NUMERIC(12, 2),
+    close NUMERIC(12, 2),
+    volume BIGINT,
+
+    CONSTRAINT unique_ticker_exchange_date UNIQUE (ticker, exchange, date)
+);
+
+CREATE TABLE IF NOT EXISTS "reliance_daily_bse" (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    ticker VARCHAR(50) NOT NULL,
+    exchange VARCHAR(10) NOT NULL CHECK (exchange IN ('NSE', 'BSE')),
+    date DATE NOT NULL,
+    open NUMERIC(12, 2),
+    high NUMERIC(12, 2),
+    low NUMERIC(12, 2),
+    close NUMERIC(12, 2),
+    volume BIGINT,
+
+    CONSTRAINT unique_reliance_daily_bse UNIQUE (ticker, exchange, date)
+);
+
+CREATE TABLE IF NOT EXISTS "reliance_60min_nse" (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    ticker VARCHAR(50) NOT NULL,
+    exchange VARCHAR(10) NOT NULL CHECK (exchange IN ('NSE', 'BSE')),
+    date TIMESTAMP NOT NULL,
+    open NUMERIC(12, 2),
+    high NUMERIC(12, 2),
+    low NUMERIC(12, 2),
+    close NUMERIC(12, 2),
+    volume BIGINT,
+    CONSTRAINT unique_reliance_60min_nse UNIQUE (ticker, exchange, date)
+);
+
+CREATE TABLE IF NOT EXISTS "reliance_60min_bse" (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    ticker VARCHAR(50) NOT NULL,
+    exchange VARCHAR(10) NOT NULL CHECK (exchange IN ('NSE', 'BSE')),
+    date TIMESTAMP NOT NULL,
+    open NUMERIC(12, 2),
+    high NUMERIC(12, 2),
+    low NUMERIC(12, 2),
+    close NUMERIC(12, 2),
+    volume BIGINT,
+    CONSTRAINT unique_reliance_60min_bse UNIQUE (ticker, exchange, date)
+);
+
+CREATE TABLE IF NOT EXISTS "reliance_25min_nse" (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    ticker VARCHAR(50) NOT NULL,
+    exchange VARCHAR(10) NOT NULL CHECK (exchange IN ('NSE', 'BSE')),
+    date TIMESTAMP NOT NULL,
+    open NUMERIC(12, 2),
+    high NUMERIC(12, 2),
+    low NUMERIC(12, 2),
+    close NUMERIC(12, 2),
+    volume BIGINT,
+    CONSTRAINT unique_reliance_25min_nse UNIQUE (ticker, exchange, date)
+);
+
+CREATE TABLE IF NOT EXISTS "reliance_25min_bse" (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    ticker VARCHAR(50) NOT NULL,
+    exchange VARCHAR(10) NOT NULL CHECK (exchange IN ('NSE', 'BSE')),
+    date TIMESTAMP NOT NULL,
+    open NUMERIC(12, 2),
+    high NUMERIC(12, 2),
+    low NUMERIC(12, 2),
+    close NUMERIC(12, 2),
+    volume BIGINT,
+    CONSTRAINT unique_reliance_25min_bse UNIQUE (ticker, exchange, date)
+);
+
+CREATE TABLE IF NOT EXISTS "reliance_15min_nse" (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    ticker VARCHAR(50) NOT NULL,
+    exchange VARCHAR(10) NOT NULL CHECK (exchange IN ('NSE', 'BSE')),
+    date TIMESTAMP NOT NULL,
+    open NUMERIC(12, 2),
+    high NUMERIC(12, 2),
+    low NUMERIC(12, 2),
+    close NUMERIC(12, 2),
+    volume BIGINT,
+    CONSTRAINT unique_reliance_15min_nse UNIQUE (ticker, exchange, date)
+);
+
+CREATE TABLE IF NOT EXISTS "reliance_15min_bse" (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    ticker VARCHAR(50) NOT NULL,
+    exchange VARCHAR(10) NOT NULL CHECK (exchange IN ('NSE', 'BSE')),
+    date TIMESTAMP NOT NULL,
+    open NUMERIC(12, 2),
+    high NUMERIC(12, 2),
+    low NUMERIC(12, 2),
+    close NUMERIC(12, 2),
+    volume BIGINT,
+    CONSTRAINT unique_reliance_15min_bse UNIQUE (ticker, exchange, date)
+);
+
+CREATE TABLE IF NOT EXISTS "reliance_5min_nse" (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    ticker VARCHAR(50) NOT NULL,
+    exchange VARCHAR(10) NOT NULL CHECK (exchange IN ('NSE', 'BSE')),
+    date TIMESTAMP NOT NULL,
+    open NUMERIC(12, 2),
+    high NUMERIC(12, 2),
+    low NUMERIC(12, 2),
+    close NUMERIC(12, 2),
+    volume BIGINT,
+    CONSTRAINT unique_reliance_5min_nse UNIQUE (ticker, exchange, date)
+);
+
+CREATE TABLE IF NOT EXISTS "reliance_5min_bse" (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    ticker VARCHAR(50) NOT NULL,
+    exchange VARCHAR(10) NOT NULL CHECK (exchange IN ('NSE', 'BSE')),
+    date TIMESTAMP NOT NULL,
+    open NUMERIC(12, 2),
+    high NUMERIC(12, 2),
+    low NUMERIC(12, 2),
+    close NUMERIC(12, 2),
+    volume BIGINT,
+    CONSTRAINT unique_reliance_5min_bse UNIQUE (ticker, exchange, date)
+);
+
+CREATE TABLE IF NOT EXISTS "reliance_1min_nse" (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    ticker VARCHAR(50) NOT NULL,
+    exchange VARCHAR(10) NOT NULL CHECK (exchange IN ('NSE', 'BSE')),
+    date TIMESTAMP NOT NULL,
+    open NUMERIC(12, 2),
+    high NUMERIC(12, 2),
+    low NUMERIC(12, 2),
+    close NUMERIC(12, 2),
+    volume BIGINT,
+    CONSTRAINT unique_reliance_1min_nse UNIQUE (ticker, exchange, date)
+);
+
+CREATE TABLE IF NOT EXISTS "reliance_1min_bse" (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    ticker VARCHAR(50) NOT NULL,
+    exchange VARCHAR(10) NOT NULL CHECK (exchange IN ('NSE', 'BSE')),
+    date TIMESTAMP NOT NULL,
+    open NUMERIC(12, 2),
+    high NUMERIC(12, 2),
+    low NUMERIC(12, 2),
+    close NUMERIC(12, 2),
+    volume BIGINT,
+    CONSTRAINT unique_reliance_1min_bse UNIQUE (ticker, exchange, date)
+);

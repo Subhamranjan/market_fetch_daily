@@ -1,0 +1,48 @@
+Run this SQL command whenever you update an instrument's name. It synchronizes instrument_name across all six market tables using the latest value from instruments.
+
+BEGIN;
+
+UPDATE market_1min m
+SET instrument_name = i.instrument_name
+FROM instruments i
+WHERE m.instrument_id = i.id
+  AND m.instrument_name IS DISTINCT FROM i.instrument_name;
+
+UPDATE market_5min m
+SET instrument_name = i.instrument_name
+FROM instruments i
+WHERE m.instrument_id = i.id
+  AND m.instrument_name IS DISTINCT FROM i.instrument_name;
+
+UPDATE market_15min m
+SET instrument_name = i.instrument_name
+FROM instruments i
+WHERE m.instrument_id = i.id
+  AND m.instrument_name IS DISTINCT FROM i.instrument_name;
+
+UPDATE market_25min m
+SET instrument_name = i.instrument_name
+FROM instruments i
+WHERE m.instrument_id = i.id
+  AND m.instrument_name IS DISTINCT FROM i.instrument_name;
+
+UPDATE market_60min m
+SET instrument_name = i.instrument_name
+FROM instruments i
+WHERE m.instrument_id = i.id
+  AND m.instrument_name IS DISTINCT FROM i.instrument_name;
+
+UPDATE market_daily m
+SET instrument_name = i.instrument_name
+FROM instruments i
+WHERE m.instrument_id = i.id
+  AND m.instrument_name IS DISTINCT FROM i.instrument_name;
+
+COMMIT;
+
+
+For example, update RELIANCE across all market tables:
+UPDATE instruments
+SET instrument_name = 'Reliance Industries Limited',
+    updated_at = NOW()
+WHERE ticker = 'RELIANCE';

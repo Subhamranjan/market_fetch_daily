@@ -1,0 +1,1132 @@
+"""Run:  python server.py   then open http://localhost:8000/workday_url.html
+Serves the HTML page and fetches NSE data for it (no browser CORS problem).
+  /csv?url=...                       daily index file from archives.nseindia.com
+  /history?index=NIFTY 50&from=dd-mm-yyyy&to=dd-mm-yyyy
+                                     historical index data (merged, oldest first)
+  /stock-history?ticker=RELIANCE&from=yyyy-mm-dd&to=yyyy-mm-dd&interval=1d&exchange=NSE
+                                     NSE/BSE stock candles from the Dhan API (see dhan_loader.py)
+  /stock-today?ticker=RELIANCE&exchange=NSE
+                                     today's candle from Dhan (built from 1-minute data)
+
+Optional but recommended:  pip install requests
+For the stock tab:         pip install requests pandas   (and fill in dhan_loader.py credentials)
+"""
+import csv, gzip, json, re, http.cookiejar, io, os, shutil, subprocess, tempfile, time
+import urllib.request, urllib.parse
+from dotenv import load_dotenv
+load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+from datetime import datetime, timedelta
+from http.server import SimpleHTTPRequestHandler, HTTPServer
+
+try:
+    import requests
+except ImportError:
+    requests = None
+import psycopg2
+from psycopg2.extras import execute_values
+
+# Dhan stock data (dhan_loader.py must be in the same folder as this file)
+try:
+    import dhan_loader
+    DHAN_IMPORT_ERROR = None
+except Exception as _e:                      # e.g. pandas not installed, or file missing
+    dhan_loader = None
+    DHAN_IMPORT_ERROR = _e
+
+DB = dict(
+    host=os.getenv("PGHOST", "192.168.1.11"),
+    port=int(os.getenv("PGPORT", "5432")),
+    dbname=os.getenv("PGDATABASE", "quant_trading"),
+    user=os.getenv("PGUSER", "thzsrx"),
+    password=os.getenv("PGPASSWORD", ""),
+)
+IDENT = re.compile(r"^[a-z_][a-z0-9_]*$")
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+
+
+MARKET_TABLES = {"1m":"market_1min", "5m":"market_5min", "15m":"market_15min",
+                 "25m":"market_25min", "60m":"market_60min", "1d":"market_daily"}
+INDEX_TABLES = {
+    "1m": "indices_1min",
+    "5m": "indices_5min",
+    "15m": "indices_15min",
+    "25m": "indices_25min",
+    "60m": "indices_60min",
+    "1d": "indices_daily",
+}
+
+IST_TZ = "Asia/Kolkata"
+
+def _norm(s):
+    return re.sub(r"[^a-z0-9]+", "_", str(s or "").strip().lower()).strip("_")
+
+def _as_date(value):
+    if isinstance(value, datetime): return value.date()
+    if hasattr(value, "year") and hasattr(value, "month"): return value
+    s = str(value or "").strip()
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%Y-%m-%d %H:%M:%S", "%d-%m-%Y %H:%M:%S"):
+        try: return datetime.strptime(s[:19], fmt).date()
+        except ValueError: pass
+    raise ValueError(f"Unsupported candle date: {value!r}")
+
+def _as_timestamp(value, daily=False):
+    s = str(value or "").strip()
+    if daily:
+        d = _as_date(s)
+        return datetime(d.year, d.month, d.day, 9, 15, tzinfo=__import__('zoneinfo').ZoneInfo(IST_TZ))
+    # Intraday Dhan timestamps are exchange-local wall-clock times (IST).
+    dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=__import__('zoneinfo').ZoneInfo(IST_TZ))
+    return dt
+
+def _ensure_exchange(cur, code):
+    name = "National Stock Exchange of India" if code == "NSE" else "BSE Limited"
+    cur.execute("""INSERT INTO exchanges(exchange_code, exchange_name) VALUES (%s,%s)
+                   ON CONFLICT(exchange_code) DO UPDATE SET exchange_name=EXCLUDED.exchange_name
+                   RETURNING id""", (code, name))
+    return cur.fetchone()[0]
+
+def _instrument(cur, exchange_id, ticker, name, kind, provider_symbol=None):
+    cur.execute("""INSERT INTO instruments(exchange_id,ticker,instrument_name,provider_symbol,instrument_type,is_active)
+                   VALUES (%s,%s,%s,%s,%s,TRUE)
+                   ON CONFLICT(exchange_id,ticker) DO UPDATE SET
+                     instrument_name=EXCLUDED.instrument_name,
+                     provider_symbol=COALESCE(EXCLUDED.provider_symbol,instruments.provider_symbol),
+                     instrument_type=EXCLUDED.instrument_type, updated_at=NOW()
+                   RETURNING id""", (exchange_id, ticker, name, provider_symbol, kind))
+    iid = cur.fetchone()[0]
+    if kind == "INDEX":
+        cur.execute("INSERT INTO indices(instrument_id) VALUES (%s) ON CONFLICT(instrument_id) DO NOTHING", (iid,))
+    return iid
+
+def _ensure_partition(cur, table, stamp):
+    # Monthly partitions are created lazily for every partitioned market table.
+    month_start = stamp.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    if month_start.month == 12:
+        next_month = month_start.replace(year=month_start.year+1, month=1)
+    else:
+        next_month = month_start.replace(month=month_start.month+1)
+    part = f"{table}_{month_start:%Y_%m}"
+    cur.execute(f"""CREATE TABLE IF NOT EXISTS "{part}" PARTITION OF "{table}"
+                    FOR VALUES FROM ('{month_start.isoformat()}') TO ('{next_month.isoformat()}')""")
+
+def _find_col(columns, *names):
+    lookup = {_norm(c): i for i,c in enumerate(columns)}
+    for name in names:
+        if _norm(name) in lookup: return lookup[_norm(name)]
+    return -1
+
+def _get(row, i):
+    return row[i] if i >= 0 and i < len(row) else None
+
+def _number(v, required=False):
+    if v is None or str(v).strip() in ("", "-"):
+        if required: raise ValueError("A required OHLC value is blank")
+        return None
+    return float(str(v).replace(",", "").strip())
+
+def _store_candles(cur, ticker, exchange, timeframe, columns, rows, kind="EQUITY"):
+    is_index = kind == "INDEX"
+
+    if is_index:
+        table = INDEX_TABLES.get(timeframe)
+    else:
+        table = MARKET_TABLES.get(timeframe)
+
+    if not table:
+        raise ValueError(f"Unsupported timeframe: {timeframe}")
+
+    exid = _ensure_exchange(cur, exchange)
+
+    if is_index:
+        # Match an existing index by ticker OR instrument name.
+        # This avoids creating duplicate index instruments.
+        search_key = re.sub(r"[^a-z0-9]", "", str(ticker).lower())
+
+        cur.execute("""
+            SELECT id, ticker, instrument_name
+            FROM instruments
+            WHERE exchange_id = %s
+              AND instrument_type = 'INDEX'
+              AND (
+                  regexp_replace(lower(ticker), '[^a-z0-9]', '', 'g') = %s
+                  OR
+                  regexp_replace(lower(instrument_name), '[^a-z0-9]', '', 'g') = %s
+              )
+            ORDER BY id
+        """, (exid, search_key, search_key))
+
+        matches = cur.fetchall()
+
+        if not matches:
+            raise ValueError(
+                f"Index '{ticker}' was not found in instruments for {exchange}. "
+                "Check its ticker or instrument_name."
+            )
+
+        if len(matches) > 1:
+            details = ", ".join(
+                f"id={r[0]} ticker={r[1]} name={r[2]}" for r in matches
+            )
+            raise ValueError(
+                f"Index '{ticker}' matches multiple instruments: {details}"
+            )
+
+        iid = matches[0][0]
+
+        cur.execute(
+            "INSERT INTO indices(instrument_id) VALUES (%s) "
+            "ON CONFLICT(instrument_id) DO NOTHING",
+            (iid,)
+        )
+
+    else:
+        # Keep the existing stock instrument behaviour.
+        iid = _instrument(cur, exid, ticker, ticker, kind, ticker)
+
+    date_i = _find_col(
+        columns, "Date", "Index Date", "candle_time", "timestamp", "index_date"
+    )
+    oi = _find_col(columns, "Open", "open_index_value", "open_index_val")
+    hi = _find_col(columns, "High", "high_index_value", "high_index_val")
+    lo = _find_col(columns, "Low", "low_index_value", "low_index_val")
+    ci = _find_col(
+        columns, "Close", "closing_index_value",
+        "close_index_value", "close_index_val"
+    )
+    vi = _find_col(
+        columns, "Volume", "Shares Traded", "shares_traded", "traded_qty"
+    )
+
+    if min(date_i, oi, hi, lo, ci) < 0:
+        raise ValueError(
+            f"{ticker}: CSV must contain Date, Open, High, Low and Close "
+            f"columns; got {columns}"
+        )
+
+    prepared = []
+
+    if is_index:
+        turnover_i = _find_col(
+            columns, "Turnover (Rs Cr)", "Turnover (Rs. Cr.)", "turnover_rs_cr"
+        )
+        point_i = _find_col(
+            columns, "Points Change", "point_change", "EOD_POINT_CHANGE"
+        )
+        change_i = _find_col(
+            columns, "Change %", "Change(%)", "change",
+            "EOD_CHANGE_PERCENT"
+        )
+        pe_i = _find_col(columns, "P/E", "pe")
+        pb_i = _find_col(columns, "P/B", "pb")
+        yield_i = _find_col(
+            columns, "Div Yield", "div_yield", "Dividend Yield"
+        )
+
+        def optional_int(value):
+            if value is None or str(value).strip() in ("", "-"):
+                return None
+            return int(float(str(value).replace(",", "").strip()))
+
+        for row in rows:
+            rawdate = _get(row, date_i)
+            if rawdate in (None, ""):
+                continue
+
+            try:
+                stamp = _as_timestamp(rawdate, timeframe == "1d")
+            except ValueError:
+                # Also accept NSE dates such as 09-Dec-2026.
+                if timeframe != "1d":
+                    raise
+                d = datetime.strptime(
+                    str(rawdate).strip(), "%d-%b-%Y"
+                ).date()
+                stamp = datetime(
+                    d.year, d.month, d.day,
+                    9, 15,
+                    tzinfo=__import__("zoneinfo").ZoneInfo(IST_TZ)
+                )
+
+            prepared.append((
+                iid,
+                stamp,
+                _number(_get(row, oi), True),
+                _number(_get(row, hi), True),
+                _number(_get(row, lo), True),
+                _number(_get(row, ci), True),
+                optional_int(_get(row, vi)) if vi >= 0 else None,
+                _number(_get(row, point_i)) if point_i >= 0 else None,
+                _number(_get(row, change_i)) if change_i >= 0 else None,
+                _number(_get(row, turnover_i)) if turnover_i >= 0 else None,
+                _number(_get(row, pe_i)) if pe_i >= 0 else None,
+                _number(_get(row, pb_i)) if pb_i >= 0 else None,
+                _number(_get(row, yield_i)) if yield_i >= 0 else None,
+            ))
+
+        if prepared:
+            if timeframe == "1d":
+                execute_values(cur, """
+                    INSERT INTO indices_daily (
+                        instrument_id, candle_time, open, high, low, close,
+                        shares_traded, point_change, change,
+                        turnover_rs_cr, p_e, p_b, div_yield
+                    )
+                    VALUES %s
+                    ON CONFLICT (instrument_id, candle_time) DO NOTHING
+                """, prepared, page_size=1000)
+            else:
+                execute_values(cur, f"""
+                    INSERT INTO "{table}" (
+                        instrument_id, candle_time, open, high, low, close,
+                        shares_traded, point_change, change
+                    )
+                    VALUES %s
+                    ON CONFLICT (instrument_id, candle_time) DO NOTHING
+                """, [r[:9] for r in prepared], page_size=1000)
+
+            inserted = max(cur.rowcount, 0)
+        else:
+            inserted = 0
+
+    else:
+        # Existing stock candle handling.
+        prepared = []
+
+        for row in rows:
+            rawdate = _get(row, date_i)
+            if rawdate in (None, ""):
+                continue
+
+            stamp = _as_timestamp(rawdate, timeframe == "1d")
+            prepared.append((
+                iid,
+                stamp,
+                _number(_get(row, oi), True),
+                _number(_get(row, hi), True),
+                _number(_get(row, lo), True),
+                _number(_get(row, ci), True),
+                int(float(_get(row, vi) or 0)) if vi >= 0 else None
+            ))
+
+        for _, stamp, *_ in prepared:
+            _ensure_partition(cur, table, stamp)
+
+        if prepared:
+            execute_values(cur, f"""
+                INSERT INTO "{table}" (
+                    instrument_id, candle_time, open, high, low, close, volume
+                )
+                VALUES %s
+                ON CONFLICT (instrument_id, candle_time) DO NOTHING
+            """, prepared, page_size=1000)
+
+            inserted = max(cur.rowcount, 0)
+        else:
+            inserted = 0
+
+    cur.execute("""
+        INSERT INTO data_ingestion_runs (
+            instrument_id, provider, timeframe,
+            data_start_time, data_end_time, completed_at,
+            status, rows_received, rows_inserted, metadata
+        )
+        VALUES (%s,%s,%s,%s,%s,NOW(),'SUCCESS',%s,%s,%s::jsonb)
+    """, (
+        iid,
+        "NSE" if is_index else "Dhan",
+        timeframe,
+        min((r[1] for r in prepared), default=None),
+        max((r[1] for r in prepared), default=None),
+        len(prepared),
+        inserted,
+        json.dumps({
+            "exchange": exchange,
+            "ticker": ticker,
+            "table": table
+        })
+    ))
+
+    return len(prepared), inserted
+
+def upload_jobs(jobs):
+    if not isinstance(jobs, list) or not jobs: raise ValueError("No upload jobs supplied")
+    conn = psycopg2.connect(**DB)
+    try:
+        messages=[]
+        with conn:
+            with conn.cursor() as cur:
+                for job in jobs:
+                    kind=job.get("kind", "stock")
+                    columns=job.get("columns") or []
+                    rows=job.get("rows") or []
+                    if not rows: continue
+                    if kind == "daily_indices":
+                        ni=_find_col(columns,"Index Name","index_name")
+                        if ni < 0: raise ValueError("Daily NSE file is missing Index Name")
+                        groups={}
+                        for row in rows:
+                            name=str(_get(row,ni) or "").strip()
+                            if name: groups.setdefault(name,[]).append(row)
+                        for name, group in groups.items():
+                            received, inserted=_store_candles(cur,name,"NSE","1d",columns,group,"INDEX")
+                            messages.append(f"{name}: {inserted}/{received} daily candles inserted")
+                    else:
+                        ticker=str(job.get("ticker") or "").strip().upper()
+                        exchange=str(job.get("exchange") or "NSE").upper()
+                        timeframe=str(job.get("timeframe") or "1d")
+                        if not ticker: raise ValueError("Ticker is missing in upload job")
+                        if exchange not in ("NSE","BSE"): raise ValueError("Exchange must be NSE or BSE")
+                        itype="INDEX" if kind == "index" else "EQUITY"
+                        received, inserted=_store_candles(cur,ticker,exchange,timeframe,columns,rows,itype)
+                        messages.append(f"{ticker} ({exchange}) {timeframe}: {inserted}/{received} candles inserted")
+        return "Upload completed. " + "; ".join(messages)
+    finally:
+        conn.close()
+
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+HOME = "https://www.nseindia.com"
+PAGE = HOME + "/reports-indices-historical-index-data"
+API = HOME + "/api/historicalOR/indicesHistory"
+CHUNK_DAYS = 360
+
+PAGE_HEADERS = {
+    "User-Agent": UA,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Accept-Encoding": "gzip, deflate",
+    "Upgrade-Insecure-Requests": "1",
+    "Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none", "Sec-Fetch-User": "?1",
+}
+API_HEADERS = {
+    "User-Agent": UA,
+    "Accept": "*/*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Accept-Encoding": "gzip, deflate",
+    "Referer": PAGE,
+    "Sec-Fetch-Dest": "empty", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Site": "same-origin",
+}
+
+
+class NSEClient:
+    """Browser-like client: keeps cookies; tries requests, falls back to curl."""
+
+    def __init__(self):
+        self.session = requests.Session() if requests else None
+        self.cookie_file = os.path.join(tempfile.gettempdir(), "nse_cookies.txt")
+        if os.path.exists(self.cookie_file):
+            os.remove(self.cookie_file)
+
+    def _curl(self, url, headers):
+        cmd = ["curl", "-sS", "-f", "-L", "--compressed", "-c", self.cookie_file, "-b", self.cookie_file]
+        for k, v in headers.items():
+            if k != "Accept-Encoding":
+                cmd += ["-H", f"{k}: {v}"]
+        out = subprocess.run(cmd + [url], capture_output=True, timeout=90)
+        if out.returncode != 0:
+            raise RuntimeError(out.stderr.decode(errors="replace").strip() or f"curl exit {out.returncode}")
+        return out.stdout
+
+    def get(self, url, headers):
+        errors = []
+        if self.session:
+            try:
+                r = self.session.get(url, headers=headers, timeout=60)
+                r.raise_for_status()
+                return r.content.decode("utf-8-sig", errors="replace")
+            except Exception as e:
+                errors.append(f"requests: {e}")
+        if shutil.which("curl"):
+            try:
+                return self._curl(url, headers).decode("utf-8-sig", errors="replace")
+            except Exception as e:
+                errors.append(f"curl: {e}")
+        if not self.session:
+            errors.append("install 'requests' (pip install requests) for better results")
+        raise RuntimeError(f"{url.split('?')[0]} -> " + " | ".join(errors))
+
+
+def to_date(s):
+    for fmt in ("%d-%b-%Y", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(s.strip(), fmt).date()
+        except ValueError:
+            pass
+
+
+def clean_cell(c):
+    c = c.strip()
+    t = c.replace(",", "")
+    try:
+        float(t)
+        return t
+    except ValueError:
+        return c
+
+
+RENAME = {
+    "EOD_TIMESTAMP": "Date",
+    "HIT_TIMESTAMP": "Date",
+    "TIMESTAMP": "Date",
+
+    "EOD_OPEN_INDEX_VAL": "Open",
+    "EOD_HIGH_INDEX_VAL": "High",
+    "EOD_LOW_INDEX_VAL": "Low",
+    "EOD_CLOSE_INDEX_VAL": "Close",
+
+    # Add these two fields
+    "EOD_POINT_CHANGE": "Points Change",
+    "EOD_POINTS_CHANGE": "Points Change",
+    "EOD_CHANGE_PERCENT": "Change %",
+    "EOD_CHANGE_PERCENTAGE": "Change %",
+
+    "HIT_TRADED_QTY": "Shares Traded",
+    "HIT_TURN_OVER": "Turnover (Rs Cr)",
+}
+DROP = {"_id", "__v", "createdAt", "updatedAt", "EOD_INDEX_NAME", "HIT_INDEX_NAME_UPPER",
+        "INDEX_NAME", "EOD_INDEX_NAME_UPPER"}
+BASE_COLS = ["Date", "Open", "High", "Low", "Close", "Shares Traded", "Turnover (Rs Cr)"]
+
+
+def norm_date(v):
+    v = str(v).strip()
+    if len(v) >= 10 and v[4:5] == "-" and v[:4].isdigit():       # 2025-10-13T00:00:00.000Z
+        v = datetime.strptime(v[:10], "%Y-%m-%d").strftime("%d-%m-%Y")
+    d = to_date(v)
+    return d
+
+
+def records_from_text(text):
+    """NSE sends either JSON ({"data": [...]}) or CSV. Return a list of dicts."""
+    t = text.lstrip()
+    if t[:1] in ("{", "["):
+        payload = json.loads(t)
+        data = payload.get("data", payload) if isinstance(payload, dict) else payload
+        if isinstance(data, dict):                    # {"indexCloseOnlineRecords": [...], "indexTurnoverRecords": [...]}
+            data = [r for v in data.values() if isinstance(v, list) for r in v]
+        if not isinstance(data, list):
+            raise RuntimeError("Unexpected JSON from NSE: " + t[:200])
+        return data
+    if t[:1] == "<":
+        raise RuntimeError("NSE returned an HTML page: " + t[:120])
+    rows = [r for r in csv.reader(io.StringIO(text)) if any(c.strip() for c in r)]
+    if not rows:
+        return []
+    head = [h.strip() for h in rows[0]]
+    return [dict(zip(head, r)) for r in rows[1:]]
+
+
+VAL_COLS = ["P/E", "P/B", "Div Yield"]
+VAL_URL = "https://niftyindices.com/Backpage.aspx/getpepbHistoricaldataDBtoString"
+VAL_PAGE = "https://niftyindices.com/reports/historical-data"
+VAL_HEADERS = {
+    "User-Agent": UA,
+    "Accept": "application/json, text/javascript, */*; q=0.01",
+    "Content-Type": "application/json; charset=UTF-8",
+    "Origin": "https://niftyindices.com",
+    "Referer": VAL_PAGE,
+    "X-Requested-With": "XMLHttpRequest",
+}
+
+
+def parse_any_date(s):
+    for fmt in ("%d %b %Y", "%d-%b-%Y", "%d-%m-%Y", "%Y-%m-%d", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(str(s).strip()[:11 if "%b" in fmt else 10].strip(), fmt).date()
+        except ValueError:
+            pass
+
+
+def num_or_blank(v):
+    v = str(v).strip().replace(",", "")
+    try:
+        float(v)
+        return v
+    except ValueError:
+        return ""
+
+
+def fetch_valuation(index, start, end):
+    """P/E, P/B and Div Yield per date from niftyindices.com -> {date: (pe, pb, dy)}"""
+    out = {}
+    sess = requests.Session() if requests else None
+    if sess:
+        try:
+            sess.get(VAL_PAGE, headers={"User-Agent": UA}, timeout=30)
+        except Exception:
+            pass
+    cur = start
+    while cur <= end:
+        stop = min(cur + timedelta(days=CHUNK_DAYS - 1), end)
+        cinfo = "{'name':'%s','startDate':'%s','endDate':'%s','indexName':'%s'}" % (
+            index, cur.strftime("%d-%b-%Y"), stop.strftime("%d-%b-%Y"), index)
+        body = json.dumps({"cinfo": cinfo})
+        if sess:
+            r = sess.post(VAL_URL, data=body, headers=VAL_HEADERS, timeout=60)
+            r.raise_for_status()
+            text, info = r.text, f"HTTP {r.status_code}, {r.headers.get('Content-Type', '?')}"
+        else:
+            req = urllib.request.Request(VAL_URL, data=body.encode(), headers=VAL_HEADERS, method="POST")
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                text, info = resp.read().decode("utf-8", errors="replace"), f"HTTP {resp.status}"
+        try:
+            payload = json.loads(text)
+        except ValueError:
+            print("niftyindices raw reply:", info, repr(text[:300]))
+            raise RuntimeError(f"niftyindices did not send JSON ({info}): {text[:60]!r}")
+        recs = payload.get("d", [])
+        if isinstance(recs, str):
+            try:
+                recs = json.loads(recs)
+            except ValueError:
+                print("niftyindices 'd' field:", repr(recs[:300]))
+                raise RuntimeError(f"niftyindices 'd' field is not JSON: {recs[:60]!r}")
+        if recs and not out:
+            print("niftyindices fields:", list(recs[0].keys()))
+        for rec in recs:
+            low = {re.sub(r"[^a-z]", "", k.lower()): v for k, v in rec.items()}
+            d = parse_any_date(low.get("date") or low.get("historicaldate") or "")
+            if d:
+                out[d] = (num_or_blank(low.get("pe", "")), num_or_blank(low.get("pb", "")),
+                          num_or_blank(low.get("divyield", low.get("dividendyield", ""))))
+        cur = stop + timedelta(days=1)
+        time.sleep(1)
+    return out
+
+
+ARCHIVE = "https://archives.nseindia.com/content/indices/ind_close_all_{date}.csv"
+MAX_FALLBACK_DAYS = 6000       # at most this many daily files are downloaded per index (~15 files/second)
+CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "valuation_cache.json")
+MAX_DOWNLOADS_PER_RUN = 600     # daily files fetched per click; run again later for the rest (cached files are free)
+REQUEST_DELAY = 0.3            # seconds each worker waits before a request, to stay under NSE's limit
+GATE_BASE = 5                 # seconds to pause when NSE starts refusing requests (doubles each time, max 60)
+VAL_STATE = {"broken": False}  # set once niftyindices.com has refused us, so it is not retried every time
+
+
+# Until about Nov 2015 the daily files used the old "CNX ..." index names
+NAME_ALIASES = {
+    "nifty 50": ["cnx nifty", "s&p cnx nifty"],
+    "nifty next 50": ["cnx nifty junior", "junior nifty"],
+    "nifty bank": ["bank nifty", "cnx bank"],
+    "nifty midcap 100": ["cnx midcap"],
+    "nifty smallcap 100": ["cnx smallcap"],
+    "nifty 100": ["cnx 100"], "nifty 200": ["cnx 200"], "nifty 500": ["cnx 500"],
+    "nifty financial services": ["cnx finance", "nifty finance"],
+    "nifty services sector": ["cnx service", "cnx services"],
+}
+
+
+def name_variants(want):
+    out = {want, *NAME_ALIASES.get(want, [])}
+    if want.startswith("nifty "):
+        out.add("cnx " + want[6:])
+    return out
+
+
+def load_cache():
+    try:
+        with open(CACHE_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_cache(cache):
+    try:
+        with open(CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump(cache, f)
+    except Exception as e:
+        print("could not write", CACHE_FILE, "-", e)
+
+
+def valuation_from_daily_files(index, dates):
+    """Backup source: the same daily files the 'Today only' button reads.
+    Results are cached in valuation_cache.json, so each day is downloaded only once.
+    -> ({date: (pe, pb, dy)}, first_error_text)"""
+    from concurrent.futures import ThreadPoolExecutor
+    want = re.sub(r"\s+", " ", index.strip().lower())
+    cache = load_cache()
+    variants = name_variants(want)
+    ckey = lambda d: f"v2|{want}|{d:%Y-%m-%d}"          # v2: old "CNX ..." names are understood now
+    out = {d: tuple(cache[ckey(d)]) for d in dates if cache.get(ckey(d))}
+    todo = [d for d in dates if ckey(d) not in cache]          # [] in cache = known to have no data
+    VAL_STATE["deferred"] = max(0, len(todo) - MAX_DOWNLOADS_PER_RUN)
+    todo = todo[:MAX_DOWNLOADS_PER_RUN]                        # newest days first; the rest next time
+    errors, done = [], [0]
+    import threading
+    lock, gate = threading.Lock(), {"until": 0.0, "hits": 0}
+
+    def wait_gate():                       # every worker pauses while NSE is limiting us
+        while True:
+            with lock:
+                delay = gate["until"] - time.time()
+            if delay <= 0:
+                return
+            time.sleep(min(delay, 1))
+
+    def punish(code):
+        with lock:
+            gate["hits"] += 1
+            pause = min(GATE_BASE * 2 ** (gate["hits"] - 1), 60)
+            if time.time() + pause > gate["until"]:
+                gate["until"] = time.time() + pause
+                print(f"   NSE is limiting requests (HTTP {code}); pausing {pause:g}s")
+
+    def reward():
+        with lock:
+            gate["hits"] = 0
+
+    good = sorted(out)[-1:]                # dates whose file is known to download fine (control files)
+
+    def control_ok():
+        """NSE answers 403 both for 'file does not exist' and for 'too many requests'.
+        Re-download a file that is known to exist: if that works, the 403 just means 'no file'."""
+        if not good:
+            return False
+        try:
+            c = good[-1]
+            req = urllib.request.Request(ARCHIVE.format(date=c.strftime("%d%m%Y")), headers={
+                "User-Agent": "Mozilla/5.0", "Accept": "text/csv,*/*;q=0.8", "Referer": "https://www.nseindia.com/"})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return resp.status == 200
+        except Exception:
+            return False
+
+    def one(d):
+        url = ARCHIVE.format(date=d.strftime("%d%m%Y"))
+        for attempt in range(1, 8):
+            wait_gate()
+            if attempt == 1:
+                time.sleep(REQUEST_DELAY)
+            try:
+                req = urllib.request.Request(url, headers={
+                    "User-Agent": "Mozilla/5.0", "Accept": "text/csv,*/*;q=0.8",
+                    "Referer": "https://www.nseindia.com/"})
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    text = resp.read().decode("utf-8-sig", errors="replace")
+                rows = list(csv.reader(io.StringIO(text)))
+                key = lambda h: re.sub(r"[^a-z]", "", h.lower())
+                head = [key(h) for h in rows[0]]
+                ni, pe, pb, dy = (head.index(k) if k in head else -1 for k in ("indexname", "pe", "pb", "divyield"))
+                for r in rows[1:]:
+                    if ni >= 0 and re.sub(r"\s+", " ", r[ni].strip().lower()) in variants:
+                        g = lambda i: num_or_blank(r[i]) if 0 <= i < len(r) else ""
+                        reward()
+                        good.append(d)
+                        return d, (g(pe), g(pb), g(dy)), True
+                near = [r[ni].strip() for r in rows[1:] if ni >= 0 and re.search(r"nifty|cnx", r[ni], re.I)][:6]
+                errors.append(f"{d:%d-%m-%Y}: '{index}' not in file; names there include {near}")
+                reward()
+                return d, None, True
+            except urllib.error.HTTPError as e:
+                if e.code == 404:                       # no file that day (holiday etc.)
+                    errors.append(f"{d:%d-%m-%Y}: HTTP 404")
+                    return d, None, True
+                err = f"{d:%d-%m-%Y}: HTTP {e.code}"
+                if e.code in (403, 429, 503):
+                    if e.code == 403 and attempt == 1:  # first refusal: just try once more
+                        time.sleep(0.5)
+                        continue
+                    if e.code == 403 and control_ok():
+                        errors.append(f"{d:%d-%m-%Y}: HTTP 403 (no file for that day)")
+                        return d, None, True            # file simply does not exist
+                    punish(e.code)                      # real rate limit: everybody backs off, then retries
+                    continue
+            except Exception as e:
+                err = f"{d:%d-%m-%Y}: {e}"
+            time.sleep(attempt)
+        errors.append(err)
+        return d, None, False                           # temporary failure: do not cache
+
+    if todo:
+        print(f"   downloading {len(todo)} daily files ({len(dates) - len(todo)} already cached)")
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        for d, v, final in ex.map(one, todo):
+            done[0] += 1
+            if v and any(v):
+                out[d] = v
+                cache[ckey(d)] = list(v)
+            elif final:
+                cache[ckey(d)] = []
+            if done[0] % 100 == 0:
+                print(f"   daily files: {done[0]}/{len(todo)}")
+                save_cache(cache)
+    if todo:
+        save_cache(cache)
+    return out, next((e for e in errors if "404" not in e), errors[0] if errors else "")
+
+
+def history_csv(index, d_from, d_to, client=None):
+    start = datetime.strptime(d_from, "%d-%m-%Y").date()
+    end = datetime.strptime(d_to, "%d-%m-%Y").date()
+    client = client or NSEClient()
+    client.get(HOME, PAGE_HEADERS)                        # cookies
+    client.get(PAGE, {**PAGE_HEADERS, "Sec-Fetch-Site": "same-origin", "Referer": HOME})
+    table, extra, first = {}, [], True                    # table: date -> {column: value}
+    cur = start
+    while cur <= end:
+        stop = min(cur + timedelta(days=CHUNK_DAYS - 1), end)
+        q = urllib.parse.urlencode({"indexType": index, "from": cur.strftime("%d-%m-%Y"),
+                                    "to": stop.strftime("%d-%m-%Y"), "csv": "true"},
+                                   quote_via=urllib.parse.quote)
+        for attempt in (1, 2, 3):
+            try:
+                recs = records_from_text(client.get(f"{API}?{q}", API_HEADERS))
+                break
+            except Exception:
+                if attempt == 3:
+                    raise
+                time.sleep(2 * attempt)
+                client.get(PAGE, {**PAGE_HEADERS, "Sec-Fetch-Site": "same-origin", "Referer": HOME})
+        if first and recs:
+            print("NSE fields:", list(recs[0].keys()))   # helps if columns need adjusting
+            first = False
+        for rec in recs:
+            row, date = {}, None
+            for k, v in rec.items():
+                k = k.strip()
+                if k in DROP or ("TIMESTAMP" in k.upper() and k not in RENAME):
+                    continue
+                name = RENAME.get(k, k)
+                if name == "Date":
+                    date = date or norm_date(v)
+                    continue
+                if isinstance(v, str):
+                    v = clean_cell(v)
+                row[name] = v
+                if name not in BASE_COLS and name not in extra:
+                    extra.append(name)
+            if date is None:
+                continue
+            table.setdefault(date, {}).update(row)
+        cur = stop + timedelta(days=1)
+        time.sleep(1)
+    if not table:
+        raise ValueError("No data returned for this index / date range")
+
+    warning = ""
+    try:
+        val = {} if VAL_STATE["broken"] else fetch_valuation(index, start, end)
+        if not val and not VAL_STATE["broken"]:
+            warning = "niftyindices.com returned no P/E, P/B, Div Yield data for this index/range"
+        for d, (pe, pb, dy) in val.items():
+            if d in table:
+                table[d].update({"P/E": pe, "P/B": pb, "Div Yield": dy})
+    except Exception as e:
+        VAL_STATE["broken"] = True
+        print("niftyindices is not usable, using the NSE daily files instead:", e)
+        warning = ""
+    # backup: fill days that still have no P/E, P/B, Div Yield from the NSE daily files
+    empty = sorted((d for d, r in table.items()
+                    if not (r.get("P/E") or r.get("P/B") or r.get("Div Yield"))), reverse=True)
+    if empty:
+        todo = empty[:MAX_FALLBACK_DAYS]
+        got, first_err = valuation_from_daily_files(index, todo)
+        for d, (pe, pb, dy) in got.items():
+            table[d].update({"P/E": pe, "P/B": pb, "Div Yield": dy})
+        left = len(empty) - len(got)
+        if got:
+            warning = (warning + " - " if warning else "") + f"{len(got)} days filled from NSE daily files"
+        if VAL_STATE.get("deferred"):
+            warning = (warning + "; " if warning else "") + (
+                f"{VAL_STATE['deferred']} older days not downloaded yet (limit of {MAX_DOWNLOADS_PER_RUN} files per click "
+                f"keeps NSE from blocking you) - click Download history again in a few minutes")
+        elif left:
+            warning = (warning + "; " if warning else "") + f"{left} days still have no P/E, P/B, Div Yield"
+            if first_err:
+                warning += f" (e.g. {first_err})"
+    if warning:
+        print("VALUATION NOTE:", index, "-", warning)
+
+    used = {c for r in table.values() for c in r}
+    cols = ([c for c in BASE_COLS[1:] if c in used] + ["Points Change", "Change %"] + VAL_COLS + [c for c in extra if c not in VAL_COLS and c not in ("Points Change", "Change %")])
+    # Avoid duplicate column names
+    cols = list(dict.fromkeys(cols))
+    out = io.StringIO()
+    w = csv.writer(out, lineterminator="\n")
+    w.writerow(["Date"] + cols)
+    for d in sorted(table):
+        w.writerow([d.strftime("%d-%m-%Y")] + [table[d].get(c, "") for c in cols])
+    return out.getvalue(), warning
+
+
+# ---------------- Yahoo Finance (old stock source, no longer used by the page) ----------------
+YAHOO_HOSTS = ["https://query1.finance.yahoo.com", "https://query2.finance.yahoo.com"]
+YAHOO_HEADERS = {"User-Agent": UA, "Accept": "application/json,text/plain,*/*",
+                 "Accept-Language": "en-US,en;q=0.9"}
+
+
+def http_get_text(url, headers):
+    if requests:
+        r = requests.get(url, headers=headers, timeout=30)
+        if r.status_code == 429:
+            raise RuntimeError("Yahoo rate limit (429) - wait a minute and try again")
+        r.raise_for_status()
+        return r.text
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+
+
+def fmt_num(v, nd):
+    if v is None:
+        return ""
+    return ("%.*f" % (nd, v)).rstrip("0").rstrip(".") if nd else str(int(v))
+
+
+def yahoo_csv(symbol, d_from, d_to, interval="1d"):
+    start = datetime.strptime(d_from, "%d-%m-%Y")
+    end = datetime.strptime(d_to, "%d-%m-%Y") + timedelta(days=1)       # make "to" inclusive
+    epoch = datetime(1970, 1, 1)
+    q = urllib.parse.urlencode({"period1": int((start - epoch).total_seconds()),
+                                "period2": int((end - epoch).total_seconds()),
+                                "interval": interval, "events": "history", "includeAdjustedClose": "true"})
+    path = "/v8/finance/chart/" + urllib.parse.quote(symbol, safe="") + "?" + q
+    last_err = None
+    for host in YAHOO_HOSTS:
+        try:
+            payload = json.loads(http_get_text(host + path, YAHOO_HEADERS))
+            break
+        except Exception as e:
+            last_err = e
+    else:
+        raise RuntimeError(f"Yahoo request failed for {symbol}: {last_err}")
+
+    chart = payload.get("chart", {})
+    if chart.get("error"):
+        raise ValueError(f"{symbol}: {chart['error'].get('description') or chart['error']}")
+    res = (chart.get("result") or [None])[0]
+    if not res or not res.get("timestamp"):
+        raise ValueError(f"{symbol}: no data for this date range (check the symbol, e.g. RELIANCE.NS)")
+    off = (res.get("meta") or {}).get("gmtoffset", 0) or 0
+    quote = res["indicators"]["quote"][0]
+    adj = ((res["indicators"].get("adjclose") or [{}])[0]).get("adjclose") or [None] * len(res["timestamp"])
+    out = io.StringIO()
+    w = csv.writer(out, lineterminator="\n")
+    w.writerow(["Date", "Open", "High", "Low", "Close", "Adj Close", "Volume"])
+    for i, ts in enumerate(res["timestamp"]):
+        if quote["close"][i] is None:                  # holiday / missing candle
+            continue
+        d = (epoch + timedelta(seconds=ts + off)).strftime("%d-%m-%Y" if interval in ("1d", "1wk", "1mo") else "%Y-%m-%d %H:%M:%S")
+        w.writerow([d, fmt_num(quote["open"][i], 2), fmt_num(quote["high"][i], 2), fmt_num(quote["low"][i], 2),
+                    fmt_num(quote["close"][i], 2), fmt_num(adj[i], 4), fmt_num(quote["volume"][i], 0)])
+    return out.getvalue()
+
+
+class H(SimpleHTTPRequestHandler):
+
+    def send_csv(self, data, warning=""):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/csv; charset=utf-8")
+
+        if warning:
+            self.send_header(
+                "X-Valuation-Warning",
+                warning.encode("ascii", "ignore").decode()[:300].replace("\n", " ")
+            )
+
+        self.end_headers()
+        self.wfile.write(
+            data if isinstance(data, bytes) else data.encode("utf-8")
+        )
+
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        q = urllib.parse.parse_qs(u.query)
+
+        # --------------------------------
+        # NSE DAILY CSV
+        # --------------------------------
+        if u.path == "/csv":
+            url = q.get("url", [""])[0]
+
+            if not url.startswith("https://archives.nseindia.com/"):
+                self.send_error(400, "Only archives.nseindia.com allowed")
+                return
+
+            try:
+                req = urllib.request.Request(
+                    url,
+                    headers={
+                        "User-Agent": UA,
+                        "Accept": "text/csv,*/*;q=0.8",
+                        "Referer": "https://www.nseindia.com/"
+                    }
+                )
+
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    self.send_csv(r.read())
+
+            except urllib.error.HTTPError as e:
+                if e.code in (403, 503):
+                    print(
+                        f"NSE answered {e.code} for",
+                        url.rsplit("/", 1)[-1],
+                        "- NSE may be blocking or overloaded."
+                    )
+
+                self.send_error(502, f"HTTP Error {e.code}: {e.reason}")
+
+            except Exception as e:
+                self.send_error(502, str(e))
+
+        # --------------------------------
+        # DHAN STOCK HISTORY / TODAY
+        # --------------------------------
+        elif u.path in ("/stock-history", "/stock-today"):
+            try:
+                if dhan_loader is None:
+                    raise RuntimeError(
+                        f"dhan_loader could not be imported: {DHAN_IMPORT_ERROR}"
+                    )
+
+                ticker = q["ticker"][0]
+                exchange = q.get("exchange", ["NSE"])[0]
+
+                if u.path == "/stock-today":
+                    interval = q.get("interval", ["1d"])[0]
+
+                    print(
+                        f"STOCK TODAY: {ticker}, "
+                        f"exchange={exchange}, interval={interval}"
+                    )
+
+                    self.send_csv(
+                        dhan_loader.today_csv(ticker, exchange, interval)
+                    )
+
+                else:
+                    self.send_csv(
+                        dhan_loader.history_csv(
+                            ticker,
+                            q["from"][0],
+                            q["to"][0],
+                            q.get("interval", ["1d"])[0],
+                            exchange
+                        )
+                    )
+
+            except Exception as e:
+                msg = str(e).replace("\n", " ")[:300]
+                print("STOCK ERROR:", msg)
+                self.send_error(502, msg)
+
+        # --------------------------------
+        # YAHOO FINANCE
+        # --------------------------------
+        elif u.path == "/yahoo":
+            try:
+                self.send_csv(
+                    yahoo_csv(
+                        q["symbol"][0],
+                        q["from"][0],
+                        q["to"][0]
+                    )
+                )
+
+            except Exception as e:
+                msg = str(e).replace("\n", " ")[:300]
+                print("YAHOO ERROR:", msg)
+                self.send_error(502, msg)
+
+        # --------------------------------
+        # NSE HISTORICAL INDEX DATA
+        # --------------------------------
+        elif u.path == "/history":
+            try:
+                index = q["index"][0]
+                start = q["from"][0]
+                end = q["to"][0]
+                interval = q.get("interval", ["1d"])[0].strip()
+
+                print(f"INDEX HISTORY: {index}, interval={interval}")
+
+                if interval in ("1d", "d", "daily"):
+                    # Existing NSE daily history implementation.
+                    text, warning = history_csv(
+                        index,
+                        start,
+                        end
+                    )
+
+                else:
+                    text = dhan_loader.index_history_csv(
+                        index,
+                        start,
+                        end,
+                        interval
+                    )
+
+                    warning = ""
+
+                self.send_csv(text, warning)
+
+            except Exception as e:
+                msg = str(e).replace("\n", " ")[:300]
+                print("HISTORY ERROR:", msg)
+                self.send_error(502, msg)
+
+        # --------------------------------
+        # DEFAULT FILE SERVER
+        # --------------------------------
+        else:
+            super().do_GET()
+
+    def do_POST(self):
+        u = urllib.parse.urlparse(self.path)
+
+        if u.path != "/upload":
+            self.send_error(404)
+            return
+
+        try:
+            n = int(self.headers.get("Content-Length", 0))
+
+            if n <= 0 or n > MAX_UPLOAD_BYTES:
+                raise ValueError("Empty or too large request")
+
+            body = json.loads(self.rfile.read(n))
+
+            msg = upload_jobs(body["jobs"])
+            code = 200
+
+        except Exception as e:
+            msg = str(e).replace("\n", " ")[:300]
+            code = 400
+            print("UPLOAD ERROR:", msg)
+
+        data = msg.encode("utf-8")
+
+        self.send_response(code)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+
+        self.wfile.write(data)
+
+
+# ========================================
+# START SERVER
+# ========================================
+
+if __name__ == "__main__":
+
+    print(
+        "requests installed:", bool(requests),
+        "| curl found:", bool(shutil.which("curl"))
+    )
+
+    if dhan_loader is None:
+        print(
+            "dhan_loader NOT available (stock tab will not work):",
+            DHAN_IMPORT_ERROR
+        )
+    else:
+        print("dhan_loader loaded (stock tab uses the Dhan API)")
+
+    print("Open http://localhost:8000/workday_url.html")
+
+    HTTPServer(("0.0.0.0", 8000), H).serve_forever()
