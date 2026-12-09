@@ -1026,13 +1026,7 @@
                     `Downloading ${i + 1}/${names.length}: ${n} (${interval})...`
                 );
 
-                updateDownloadProgress(
-                    "h",
-                    i,
-                    names.length,
-                    `Downloading ${n}...`
-                );
-                );
+                updateDownloadProgress("h", i, names.length, `Downloading ${n}...`);
 
                 try {
                     const url = "/history?index=" + encodeURIComponent(n.toUpperCase())
