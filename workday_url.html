@@ -1090,9 +1090,7 @@
                     const response = await fetch(url);
 
                     if (!response.ok) {
-                        throw new Error(
-                            (await response.text()).slice(0, 200) || "HTTP " + response.status
-                        );
+                        throw new Error("HTTP " + response.status + ": " + await errText(response));
                     }
 
                     const warning = response.headers.get("X-Valuation-Warning");
