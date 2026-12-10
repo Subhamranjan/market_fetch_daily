@@ -287,13 +287,6 @@ def fetch_index_intraday(index, interval, start, end):
         raise DhanError("End date must be on or after start date.")
 
     sid = index_security_id(index)
-    earliest = datetime.now() - timedelta(days=5 * 365)
-    if end_dt < earliest:
-        raise DhanError(
-            f"Dhan intraday data covers only the last 5 years (from about "
-            f"{earliest:%d-%m-%Y}). Use the Daily interval for older dates."
-        )
-    start_dt = max(start_dt, earliest.replace(hour=0, minute=0, second=0, microsecond=0))
 
     current = start_dt
     frames = []
