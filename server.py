@@ -919,23 +919,20 @@ def yahoo_csv(symbol, d_from, d_to, interval="1d"):
 class H(SimpleHTTPRequestHandler):
 
     def send_csv(self, data, warning=""):
-    # Convert CSV into bytes before sending headers.
-       body = data if isinstance(data, bytes) else data.encode("utf-8")
+        body = data if isinstance(data, bytes) else data.encode("utf-8")
 
-       self.send_response(200)
-       self.send_header("Content-Type", "text/csv; charset=utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/csv; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        if warning:
+            self.send_header(
+                "X-Valuation-Warning",
+                warning.encode("ascii", "ignore").decode().replace("\n", " ")[:300]
+            )
 
-       # Required for browser download progress calculation.
-       self.send_header("Content-Length", str(len(body)))
-
-       if warning:
-          self.send_header(
-              "X-Valuation-Warning",
-              warning.encode("ascii", "ignore").decode()[:300].replace("\n", " ")
-          )
-
-          self.end_headers()
-          self.wfile.write(body)
+        # These must run whether or not there is a warning
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
