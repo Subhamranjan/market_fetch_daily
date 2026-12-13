@@ -13,6 +13,7 @@ For the stock tab:         pip install requests pandas   (and fill in dhan_loade
 """
 import csv, gzip, json, re, http.cookiejar, io, os, shutil, subprocess, tempfile, time
 import urllib.request, urllib.parse
+from psycopg2.extensions import adapt
 from dotenv import load_dotenv
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 from datetime import datetime, timedelta
@@ -915,20 +916,34 @@ def yahoo_csv(symbol, d_from, d_to, interval="1d"):
                     fmt_num(quote["close"][i], 2), fmt_num(adj[i], 4), fmt_num(quote["volume"][i], 0)])
     return out.getvalue()
 
+def pg_size_pretty(size_bytes):
+    units = ["bytes", "kB", "MB", "GB", "TB"]
+    size = float(size_bytes)
+
+    for unit in units:
+        if size < 1024 or unit == "TB":
+            if unit == "bytes":
+                return f"{int(size)} bytes"
+            return f"{size:.1f} {unit}"
+        size /= 1024
+
 def get_database_stats():
     conn = psycopg2.connect(**DB)
 
     try:
         with conn.cursor() as cur:
 
-            # Database summary
+            # --------------------------------
+            # DATABASE SUMMARY
+            # --------------------------------
             cur.execute("""
                 SELECT
                     current_database(),
-                    COUNT(*) AS total_tables,
+                    COUNT(*),
                     pg_size_pretty(pg_database_size(current_database())),
                     ROUND(
-                        pg_database_size(current_database()) / 1024.0 / 1024 / 1024,
+                        pg_database_size(current_database())
+                        / 1024.0 / 1024 / 1024,
                         2
                     )
                 FROM information_schema.tables
@@ -938,31 +953,135 @@ def get_database_stats():
 
             db_name, total_tables, db_size, db_size_gb = cur.fetchone()
 
-            # Individual table statistics
+            # --------------------------------
+            # GET PARENT TABLES
+            # Exclude child partitions from this list.
+            # --------------------------------
             cur.execute("""
                 SELECT
-                    schemaname,
-                    relname,
-                    n_live_tup AS estimated_rows,
-                    pg_size_pretty(pg_table_size(relid)) AS data_size,
-                    pg_size_pretty(pg_indexes_size(relid)) AS index_size,
-                    pg_size_pretty(pg_total_relation_size(relid)) AS total_size,
-                    pg_total_relation_size(relid) AS total_bytes
-                FROM pg_stat_user_tables
-                ORDER BY pg_total_relation_size(relid) DESC;
+                    p.oid,
+                    p.relname,
+                    p.relkind,
+                    COALESCE(s.n_live_tup, 0) AS estimated_rows,
+                    pg_table_size(p.oid) AS data_bytes,
+                    pg_indexes_size(p.oid) AS index_bytes,
+                    pg_total_relation_size(p.oid) AS total_bytes,
+
+                    EXISTS (
+                        SELECT 1
+                        FROM pg_inherits i
+                        WHERE i.inhparent = p.oid
+                    ) AS has_partitions
+
+                FROM pg_class p
+
+                JOIN pg_namespace n
+                    ON n.oid = p.relnamespace
+
+                LEFT JOIN pg_stat_user_tables s
+                    ON s.relid = p.oid
+
+                WHERE n.nspname = 'public'
+                  AND p.relkind IN ('r', 'p')
+
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM pg_inherits i
+                      WHERE i.inhrelid = p.oid
+                  )
+
+                ORDER BY p.relname;
             """)
+
+            parent_rows = cur.fetchall()
 
             tables = []
 
-            for row in cur.fetchall():
+            # --------------------------------
+            # PROCESS EACH PARENT TABLE
+            # --------------------------------
+            for parent in parent_rows:
+
+                (
+                    parent_oid,
+                    parent_name,
+                    relkind,
+                    estimated_rows,
+                    data_bytes,
+                    index_bytes,
+                    total_bytes,
+                    has_partitions
+                ) = parent
+
+                partitions = []
+
+                # --------------------------------
+                # GET CHILD PARTITIONS
+                # --------------------------------
+                if has_partitions:
+
+                    cur.execute("""
+                        SELECT
+                            c.relname,
+                            COALESCE(s.n_live_tup, 0),
+                            pg_table_size(c.oid),
+                            pg_indexes_size(c.oid),
+                            pg_total_relation_size(c.oid)
+
+                        FROM pg_inherits i
+
+                        JOIN pg_class c
+                            ON c.oid = i.inhrelid
+
+                        LEFT JOIN pg_stat_user_tables s
+                            ON s.relid = c.oid
+
+                        WHERE i.inhparent = %s
+
+                        ORDER BY c.relname;
+                    """, (parent_oid,))
+
+                    child_rows = cur.fetchall()
+
+                    # Parent statistics should include its partitions.
+                    estimated_rows = 0
+                    data_bytes = 0
+                    index_bytes = 0
+                    total_bytes = 0
+
+                    for child in child_rows:
+
+                        (
+                            child_name,
+                            child_rows_est,
+                            child_data,
+                            child_index,
+                            child_total
+                        ) = child
+
+                        estimated_rows += child_rows_est
+                        data_bytes += child_data
+                        index_bytes += child_index
+                        total_bytes += child_total
+
+                        partitions.append({
+                            "table": child_name,
+                            "estimated_rows": child_rows_est,
+                            "data_size": pg_size_pretty(child_data),
+                            "index_size": pg_size_pretty(child_index),
+                            "total_size": pg_size_pretty(child_total),
+                            "total_bytes": child_total
+                        })
+
                 tables.append({
-                    "schema": row[0],
-                    "table": row[1],
-                    "estimated_rows": row[2],
-                    "data_size": row[3],
-                    "index_size": row[4],
-                    "total_size": row[5],
-                    "total_bytes": row[6]
+                    "table": parent_name,
+                    "estimated_rows": estimated_rows,
+                    "data_size": pg_size_pretty(data_bytes),
+                    "index_size": pg_size_pretty(index_bytes),
+                    "total_size": pg_size_pretty(total_bytes),
+                    "total_bytes": total_bytes,
+                    "is_partitioned": has_partitions,
+                    "partitions": partitions
                 })
 
             return {

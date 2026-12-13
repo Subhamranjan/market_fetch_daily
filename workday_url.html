@@ -293,6 +293,59 @@
             color: white;
         }
 
+        /* Parent table and partition controls */
+
+        .db-expand-btn {
+            margin: 0;
+            padding: 4px 10px;
+            font-size: 12px;
+            border: 1px solid #9ca3af;
+            border-radius: 4px;
+            background: #f3f4f6;
+            cursor: pointer;
+        }
+
+        .db-expand-btn:hover {
+            background: #dbeafe;
+        }
+
+        .db-parent {
+            font-weight: 600;
+        }
+
+        .db-partition-row {
+            display: none;
+            background: #f9fafb;
+        }
+
+        .db-partition-row td {
+            padding: 12px 20px;
+        }
+
+        .db-partition-table {
+            width: 100%;
+            min-width: 600px;
+            border-collapse: collapse;
+            background: white;
+        }
+
+        .db-partition-table th {
+            background: #e5e7eb !important;
+            color: #222 !important;
+            position: static;
+        }
+
+        .db-partition-table td,
+        .db-partition-table th {
+            padding: 6px 10px;
+            border: 1px solid #ddd;
+        }
+
+        .db-partition-name {
+            padding-left: 20px !important;
+            color: #4b5563;
+        }
+
         @media(max-width:600px) {
             body {
                 margin: 12px auto
@@ -651,7 +704,7 @@
 
             tbody.innerHTML = `
         <tr>
-            <td colspan="5">Loading...</td>
+            <td colspan="6">Loading...</td>
         </tr>
     `;
 
@@ -675,31 +728,132 @@
                 document.getElementById("db-size").textContent =
                     data.database_size;
 
-                // Table statistics
+                // Check tables
                 if (!data.tables || data.tables.length === 0) {
 
                     tbody.innerHTML = `
                 <tr>
-                    <td colspan="5">No tables found.</td>
+                    <td colspan="6">No tables found.</td>
                 </tr>
             `;
 
-                } else {
-
-                    tbody.innerHTML = data.tables.map(t => `
-                <tr>
-                    <td>${esc(t.table)}</td>
-                    <td>${Number(t.estimated_rows).toLocaleString("en-IN")}</td>
-                    <td>${esc(t.data_size)}</td>
-                    <td>${esc(t.index_size)}</td>
-                    <td><strong>${esc(t.total_size)}</strong></td>
-                </tr>
-            `).join("");
-
+                    status.textContent = "No tables found.";
+                    return;
                 }
 
+                // Render parent tables
+                tbody.innerHTML = data.tables.map((t, index) => {
+
+                    const partitions = Array.isArray(t.partitions)
+                        ? t.partitions
+                        : [];
+
+                    const hasPartitions = partitions.length > 0;
+
+                    const parentRow = `
+                <tr class="db-parent">
+
+                    <td>
+                        ${hasPartitions
+                            ? `
+                                <button
+                                    class="db-expand-btn"
+                                    id="db-btn-${index}"
+                                    onclick="togglePartitions(${index})"
+                                >
+                                    + Expand
+                                </button>
+                              `
+                            : `
+                                <span style="display:inline-block;width:76px">
+                                    —
+                                </span>
+                              `
+                        }
+
+                        ${esc(t.table)}
+                    </td>
+
+                    <td>
+                        ${Number(t.estimated_rows).toLocaleString("en-IN")}
+                    </td>
+
+                    <td>${esc(t.data_size)}</td>
+
+                    <td>${esc(t.index_size)}</td>
+
+                    <td>
+                        <strong>${esc(t.total_size)}</strong>
+                    </td>
+
+                </tr>
+            `;
+
+                    // Render partitions (initially hidden)
+                    let partitionRow = "";
+
+                    if (hasPartitions) {
+
+                        partitionRow = `
+                    <tr
+                        class="db-partition-row"
+                        id="db-partitions-${index}"
+                    >
+                        <td colspan="5">
+
+                            <table class="db-partition-table">
+
+                                <thead>
+                                    <tr>
+                                        <th>Partition Table</th>
+                                        <th>Estimated Rows</th>
+                                        <th>Data Size</th>
+                                        <th>Index Size</th>
+                                        <th>Total Size</th>
+                                    </tr>
+                                </thead>
+
+                                <tbody>
+
+                                    ${partitions.map(p => `
+
+                                        <tr>
+
+                                            <td class="db-partition-name">
+                                                └ ${esc(p.table)}
+                                            </td>
+
+                                            <td>
+                                                ${Number(p.estimated_rows).toLocaleString("en-IN")}
+                                            </td>
+
+                                            <td>${esc(p.data_size)}</td>
+
+                                            <td>${esc(p.index_size)}</td>
+
+                                            <td>
+                                                <strong>${esc(p.total_size)}</strong>
+                                            </td>
+
+                                        </tr>
+
+                                    `).join("")}
+
+                                </tbody>
+
+                            </table>
+
+                        </td>
+                    </tr>
+                `;
+                    }
+
+                    return parentRow + partitionRow;
+
+                }).join("");
+
                 status.textContent =
-                    "Database statistics loaded successfully.";
+                    `Loaded ${data.tables.length} parent tables successfully.`;
 
             } catch (error) {
 
@@ -710,10 +864,36 @@
 
                 tbody.innerHTML = `
             <tr>
-                <td colspan="5">Failed to load database statistics.</td>
+                <td colspan="6">
+                    Failed to load database statistics.
+                </td>
             </tr>
         `;
             }
+        }
+
+
+        // Expand or collapse partition tables
+        function togglePartitions(index) {
+
+            const row = document.getElementById(
+                "db-partitions-" + index
+            );
+
+            const button = document.getElementById(
+                "db-btn-" + index
+            );
+
+            if (!row || !button) return;
+
+            const isHidden = row.style.display === "none" ||
+                row.style.display === "";
+
+            row.style.display = isHidden ? "table-row" : "none";
+
+            button.textContent = isHidden
+                ? "- Collapse"
+                : "+ Expand";
         }
 
         async function readResponseWithProgress(response, prefix, label = "Downloading") {
