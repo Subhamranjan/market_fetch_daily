@@ -999,21 +999,46 @@ def get_historical_inventory(cur):
                 instrument_name,
                 total_rows,
                 first_date,
-                last_date
+                last_date,
+                exchange_id
             ) in cur.fetchall():
 
                 if instrument_id not in inventory[category]:
-
                     inventory[category][instrument_id] = {
-                        "instrument": instrument_name,
-                        "start_year": first_date.year,
-                        "end_year": last_date.year,
-                        "daily": 0,
-                        "60m": 0,
-                        "25m": 0,
-                        "15m": 0,
-                        "5m": 0,
-                        "1m": 0
+                       "id": instrument_id,
+                       "exchange_id": exchange_id,
+                       "instrument": instrument_name,
+
+                       "daily": {
+                           "count": 0,
+                           "start_year": None,
+                           "end_year": None
+                       },
+                       "60m": {
+                          "count": 0,
+                          "start_year": None,
+                          "end_year": None
+                       },
+                       "25m": {
+                           "count": 0,
+                           "start_year": None,
+                           "end_year": None
+                       },
+                       "15m": {
+                           "count": 0,
+                           "start_year": None,
+                           "end_year": None
+                       },
+                       "5m": {
+                          "count": 0,
+                          "start_year": None,
+                          "end_year": None
+                       },
+                       "1m": {
+                          "count": 0,
+                          "start_year": None,
+                          "end_year": None
+                       }
                     }
 
                 item = inventory[category][instrument_id]
@@ -1030,7 +1055,11 @@ def get_historical_inventory(cur):
                 )
 
                 # Store individual timeframe row count.
-                item[timeframe] = total_rows
+                item[timeframe] = {
+                        "count": total_rows,
+                        "start_year": first_date.year if first_date else None,
+                        "end_year": last_date.year if last_date else None
+                }
 
     # Add year range to instrument name.
     for category in inventory:
