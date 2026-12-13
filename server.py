@@ -927,6 +927,109 @@ def pg_size_pretty(size_bytes):
             return f"{size:.1f} {unit}"
         size /= 1024
 
+def get_historical_inventory(cur):
+
+    timeframe_tables = {
+        "daily": {
+            "indices": "indices_daily",
+            "stocks": "market_daily"
+        },
+        "60m": {
+            "indices": "indices_60min",
+            "stocks": "market_60min"
+        },
+        "25m": {
+            "indices": "indices_25min",
+            "stocks": "market_25min"
+        },
+        "15m": {
+            "indices": "indices_15min",
+            "stocks": "market_15min"
+        },
+        "5m": {
+            "indices": "indices_5min",
+            "stocks": "market_5min"
+        },
+        "1m": {
+            "indices": "indices_1min",
+            "stocks": "market_1min"
+        }
+    }
+
+    inventory = {
+        "indices": {},
+        "stocks": {}
+    }
+
+    instrument_types = {
+        "indices": "INDEX",
+        "stocks": "EQUITY"
+    }
+
+    for category, instrument_type in instrument_types.items():
+
+        for timeframe, tables in timeframe_tables.items():
+
+            table_name = tables[category]
+
+            # Skip a table if it does not exist.
+            cur.execute(
+                "SELECT to_regclass(%s)",
+                (f"public.{table_name}",)
+            )
+
+            if cur.fetchone()[0] is None:
+                continue
+
+            # Get actual candle count for each instrument.
+            cur.execute(f"""
+                SELECT
+                    i.id,
+                    COALESCE(i.instrument_name, i.ticker) AS instrument,
+                    COUNT(*) AS total_rows
+
+                FROM "{table_name}" h
+
+                JOIN instruments i
+                    ON i.id = h.instrument_id
+
+                WHERE i.instrument_type = %s
+
+                GROUP BY i.id, i.instrument_name, i.ticker
+
+                HAVING COUNT(*) > 0
+
+                ORDER BY instrument;
+            """, (instrument_type,))
+
+            for instrument_id, instrument_name, total_rows in cur.fetchall():
+
+                if instrument_id not in inventory[category]:
+
+                    inventory[category][instrument_id] = {
+                        "instrument": instrument_name,
+                        "daily": 0,
+                        "60m": 0,
+                        "25m": 0,
+                        "15m": 0,
+                        "5m": 0,
+                        "1m": 0
+                    }
+
+                inventory[category][instrument_id][timeframe] = total_rows
+
+    return {
+        "indices": sorted(
+            inventory["indices"].values(),
+            key=lambda x: x["instrument"]
+        ),
+        "stocks": sorted(
+            inventory["stocks"].values(),
+            key=lambda x: x["instrument"]
+        )
+    }
+
+
 def get_database_stats():
     conn = psycopg2.connect(**DB)
 

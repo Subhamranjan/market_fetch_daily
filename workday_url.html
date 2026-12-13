@@ -346,6 +346,59 @@
             color: #4b5563;
         }
 
+        /* Database Monitor layout */
+
+        .db-section-title {
+            margin-top: 35px;
+            padding-bottom: 10px;
+            border-bottom: 2px solid #e5e7eb;
+            font-size: 21px;
+        }
+
+        .db-subtitle {
+            margin: 22px 0 10px;
+            font-size: 16px;
+            color: #374151;
+        }
+
+        .db-inventory-table {
+            min-width: 750px !important;
+        }
+
+        .db-inventory-table th {
+            background: #1f2937;
+            color: white;
+            text-align: center;
+        }
+
+        .db-inventory-table td {
+            text-align: center;
+        }
+
+        .db-inventory-table td:first-child {
+            text-align: left;
+            font-weight: 600;
+        }
+
+        .db-inventory-table td:not(:first-child) {
+            font-variant-numeric: tabular-nums;
+        }
+
+        .db-zero {
+            color: #9ca3af;
+        }
+
+        .db-count {
+            color: #15803d;
+            font-weight: 600;
+        }
+
+        .db-empty {
+            color: #6b7280;
+            text-align: center !important;
+            padding: 15px;
+        }
+
         @media(max-width:600px) {
             body {
                 margin: 12px auto
@@ -582,7 +635,18 @@
 
         <!-- Today data  -->
         <button onclick="loadStockTodayOnly()">Today only (Selected Interval)</button>
+        INDEX INVENTORY
 
+        Instrument Daily 60m 25m 15m 5m 1m
+        NIFTY 50 2500 12000 28000 45000 80000 200000
+        NIFTY BANK 2500 12000 28000 45000 80000 200000
+
+
+        STOCK INVENTORY
+
+        Instrument Daily 60m 25m 15m 5m 1m
+        RELIANCE 2500 12000 28000 45000 80000 200000
+        TCS 2500 12000 28000 45000 80000 200000
         <div id="sStatus" class="status"></div>
         <div id="sProgressWrap" class="download-progress" hidden>
             <div class="progress-info">
@@ -618,20 +682,19 @@
     <div class="panel" id="panelDatabase">
 
         <h2>Database Monitor</h2>
-        <p><small>
-                Monitor PostgreSQL database size, table count,
-                estimated rows and storage usage.
-            </small></p>
 
+        <!-- DATABASE SUMMARY -->
         <div class="db-summary">
             <div class="db-card">
                 <h3>Database</h3>
                 <p id="db-name">Loading...</p>
             </div>
+
             <div class="db-card">
                 <h3>Total Tables</h3>
                 <p id="db-tables">Loading...</p>
             </div>
+
             <div class="db-card">
                 <h3>Database Size</h3>
                 <p id="db-size">Loading...</p>
@@ -640,6 +703,63 @@
 
         <button onclick="loadDatabaseStats()">Refresh Statistics</button>
         <div id="db-status" class="status"></div>
+
+        <!-- HISTORICAL DATA INVENTORY -->
+        <h2 class="db-section-title">Historical Data Inventory</h2>
+
+        <h3 class="db-subtitle">Index Inventory</h3>
+        <div class="tablewrap">
+            <table class="db-inventory-table">
+                <thead>
+                    <tr>
+                        <th>Instrument</th>
+                        <th>Daily</th>
+                        <th>60m</th>
+                        <th>25m</th>
+                        <th>15m</th>
+                        <th>5m</th>
+                        <th>1m</th>
+                    </tr>
+                </thead>
+                <tbody id="db-index-inventory">
+                    <tr>
+                        <td colspan="7">Loading index inventory...</td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
+
+        <h3 class="db-subtitle">Stock Inventory</h3>
+        <div class="tablewrap">
+            <table class="db-inventory-table">
+                <thead>
+                    <tr>
+                        <th>Instrument</th>
+                        <th>Daily</th>
+                        <th>60m</th>
+                        <th>25m</th>
+                        <th>15m</th>
+                        <th>5m</th>
+                        <th>1m</th>
+                    </tr>
+                </thead>
+                <tbody id="db-stock-inventory">
+                    <tr>
+                        <td colspan="7">Loading stock inventory...</td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
+
+        <!-- DATABASE STORAGE MONITOR -->
+        <h2 class="db-section-title">Database Storage Monitor</h2>
+
+        <p>
+            <small>
+                Only tables and partitions containing more than zero rows are displayed.
+            </small>
+        </p>
+
         <div class="tablewrap">
             <table>
                 <thead>
@@ -651,9 +771,10 @@
                         <th>Total Size</th>
                     </tr>
                 </thead>
+
                 <tbody id="db-table-body">
                     <tr>
-                        <td colspan="5">Loading database statistics...</td>
+                        <td colspan="5">Loading storage statistics...</td>
                     </tr>
                 </tbody>
             </table>
@@ -694,17 +815,63 @@
             return (bytes / (1024 * 1024)).toFixed(2) + " MB";
         }
 
+        function formatRows(value) {
+            return Number(value || 0).toLocaleString("en-IN");
+        }
+
+        function renderInventory(elementId, rows) {
+
+            const tbody = document.getElementById(elementId);
+
+            if (!Array.isArray(rows) || rows.length === 0) {
+                tbody.innerHTML = `
+            <tr>
+                <td colspan="7" class="db-empty">
+                    No historical data available.
+                </td>
+            </tr>
+        `;
+                return;
+            }
+
+            tbody.innerHTML = rows.map(item => {
+
+                const values = [
+                    item.daily,
+                    item["60m"],
+                    item["25m"],
+                    item["15m"],
+                    item["5m"],
+                    item["1m"]
+                ];
+
+                return `
+            <tr>
+                <td>${esc(item.instrument)}</td>
+
+                ${values.map(value => `
+                    <td class="${Number(value) > 0 ? "db-count" : "db-zero"}">
+                        ${formatRows(value)}
+                    </td>
+                `).join("")}
+            </tr>
+        `;
+
+            }).join("");
+        }
+
+
         async function loadDatabaseStats() {
 
             const status = document.getElementById("db-status");
-            const tbody = document.getElementById("db-table-body");
+            const storageBody = document.getElementById("db-table-body");
 
             status.className = "status";
             status.textContent = "Fetching database statistics...";
 
-            tbody.innerHTML = `
+            storageBody.innerHTML = `
         <tr>
-            <td colspan="6">Loading...</td>
+            <td colspan="5">Loading...</td>
         </tr>
     `;
 
@@ -718,45 +885,74 @@
 
                 const data = await response.json();
 
-                // Database summary
+                // --------------------------------
+                // DATABASE SUMMARY
+                // --------------------------------
+
                 document.getElementById("db-name").textContent =
                     data.database;
 
                 document.getElementById("db-tables").textContent =
-                    Number(data.total_tables).toLocaleString("en-IN");
+                    formatRows(data.total_tables);
 
                 document.getElementById("db-size").textContent =
                     data.database_size;
 
-                // Check tables
-                if (!data.tables || data.tables.length === 0) {
+                // --------------------------------
+                // HISTORICAL DATA INVENTORY
+                // --------------------------------
 
-                    tbody.innerHTML = `
+                const inventory = data.historical_inventory || {};
+
+                renderInventory(
+                    "db-index-inventory",
+                    inventory.indices || []
+                );
+
+                renderInventory(
+                    "db-stock-inventory",
+                    inventory.stocks || []
+                );
+
+                // --------------------------------
+                // DATABASE STORAGE MONITOR
+                // Only estimated_rows > 0
+                // --------------------------------
+
+                const tables = (data.tables || [])
+                    .filter(t => Number(t.estimated_rows) > 0)
+                    .sort((a, b) =>
+                        Number(b.estimated_rows) - Number(a.estimated_rows)
+                    );
+
+                if (tables.length === 0) {
+
+                    storageBody.innerHTML = `
                 <tr>
-                    <td colspan="6">No tables found.</td>
+                    <td colspan="5" class="db-empty">
+                        No tables contain data.
+                    </td>
                 </tr>
             `;
 
-                    status.textContent = "No tables found.";
+                    status.textContent =
+                        "Database statistics loaded. No tables contain rows.";
+
                     return;
                 }
 
-                data.tables.sort((a, b) =>
-                    Number(b.estimated_rows) - Number(a.estimated_rows)
-                );
+                storageBody.innerHTML = tables.map((t, index) => {
 
-                // Render parent tables
-                tbody.innerHTML = data.tables.map((t, index) => {
-
-                    const partitions = Array.isArray(t.partitions)
+                    // Only show partitions with rows > 0.
+                    const partitions = (Array.isArray(t.partitions)
                         ? t.partitions
-                        : [];
+                        : []
+                    ).filter(p => Number(p.estimated_rows) > 0);
 
                     const hasPartitions = partitions.length > 0;
 
                     const parentRow = `
                 <tr class="db-parent">
-
                     <td>
                         ${hasPartitions
                             ? `
@@ -767,26 +963,24 @@
                                 >
                                     + Expand
                                 </button>
-                              `
+                            `
                             : `
                                 <span style="display:inline-block;width:76px">
                                     —
                                 </span>
-                              `
+                            `
                         }
 
                         ${esc(t.table)}
                     </td>
 
-                    <td>${Number(t.estimated_rows).toLocaleString("en-IN")}</td>
+                    <td>${formatRows(t.estimated_rows)}</td>
                     <td>${esc(t.data_size)}</td>
                     <td>${esc(t.index_size)}</td>
-                    <td>${esc(t.total_size)}</td>
-
+                    <td><strong>${esc(t.total_size)}</strong></td>
                 </tr>
             `;
 
-                    // Render partitions (initially hidden)
                     let partitionRow = "";
 
                     if (hasPartitions) {
@@ -811,31 +1005,20 @@
                                 </thead>
 
                                 <tbody>
-
                                     ${partitions.map(p => `
-
                                         <tr>
-
                                             <td class="db-partition-name">
                                                 └ ${esc(p.table)}
                                             </td>
 
-                                            <td>
-                                                ${Number(p.estimated_rows).toLocaleString("en-IN")}
-                                            </td>
-
+                                            <td>${formatRows(p.estimated_rows)}</td>
                                             <td>${esc(p.data_size)}</td>
-
                                             <td>${esc(p.index_size)}</td>
-
                                             <td>
                                                 <strong>${esc(p.total_size)}</strong>
                                             </td>
-
                                         </tr>
-
                                     `).join("")}
-
                                 </tbody>
 
                             </table>
@@ -850,7 +1033,7 @@
                 }).join("");
 
                 status.textContent =
-                    `Loaded ${data.tables.length} parent tables successfully.`;
+                    `Loaded ${tables.length} tables containing data successfully.`;
 
             } catch (error) {
 
@@ -859,38 +1042,14 @@
                 status.className = "status err";
                 status.textContent = "Error: " + error.message;
 
-                tbody.innerHTML = `
+                storageBody.innerHTML = `
             <tr>
-                <td colspan="6">
+                <td colspan="5">
                     Failed to load database statistics.
                 </td>
             </tr>
         `;
             }
-        }
-
-
-        // Expand or collapse partition tables
-        function togglePartitions(index) {
-
-            const row = document.getElementById(
-                "db-partitions-" + index
-            );
-
-            const button = document.getElementById(
-                "db-btn-" + index
-            );
-
-            if (!row || !button) return;
-
-            const isHidden = row.style.display === "none" ||
-                row.style.display === "";
-
-            row.style.display = isHidden ? "table-row" : "none";
-
-            button.textContent = isHidden
-                ? "- Collapse"
-                : "+ Expand";
         }
 
         async function readResponseWithProgress(response, prefix, label = "Downloading") {
