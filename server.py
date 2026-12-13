@@ -953,13 +953,15 @@ def get_historical_inventory(cur):
         "stocks": "EQUITY"
     }
 
+    timeframes = ["daily", "60m", "25m", "15m", "5m", "1m"]
+
     for category, instrument_type in instrument_types.items():
 
         for timeframe, tables in timeframe_tables.items():
 
             table_name = tables[category]
 
-            # Check whether the table exists.
+            # Check whether table exists.
             cur.execute(
                 "SELECT to_regclass(%s)",
                 (f"public.{table_name}",)
@@ -968,10 +970,11 @@ def get_historical_inventory(cur):
             if cur.fetchone()[0] is None:
                 continue
 
-            # Get row count and date range for each instrument.
+            # Retrieve instrument information and timeframe statistics.
             cur.execute(f"""
                 SELECT
                     i.id,
+                    i.exchange_id,
                     COALESCE(i.instrument_name, i.ticker) AS instrument,
                     COUNT(*) AS total_rows,
                     MIN(h.candle_time) AS first_date,
@@ -986,6 +989,7 @@ def get_historical_inventory(cur):
 
                 GROUP BY
                     i.id,
+                    i.exchange_id,
                     i.instrument_name,
                     i.ticker
 
@@ -994,83 +998,67 @@ def get_historical_inventory(cur):
                 ORDER BY instrument;
             """, (instrument_type,))
 
+            rows = cur.fetchall()
+
             for (
                 instrument_id,
+                exchange_id,
                 instrument_name,
                 total_rows,
                 first_date,
-                last_date,
-                exchange_id
-            ) in cur.fetchall():
+                last_date
+            ) in rows:
 
+                # Initialize instrument only once.
                 if instrument_id not in inventory[category]:
-                    inventory[category][instrument_id] = {
-                       "id": instrument_id,
-                       "exchange_id": exchange_id,
-                       "instrument": instrument_name,
 
-                       "daily": {
-                           "count": 0,
-                           "start_year": None,
-                           "end_year": None
-                       },
-                       "60m": {
-                          "count": 0,
-                          "start_year": None,
-                          "end_year": None
-                       },
-                       "25m": {
-                           "count": 0,
-                           "start_year": None,
-                           "end_year": None
-                       },
-                       "15m": {
-                           "count": 0,
-                           "start_year": None,
-                           "end_year": None
-                       },
-                       "5m": {
-                          "count": 0,
-                          "start_year": None,
-                          "end_year": None
-                       },
-                       "1m": {
-                          "count": 0,
-                          "start_year": None,
-                          "end_year": None
-                       }
+                    inventory[category][instrument_id] = {
+                        "id": instrument_id,
+                        "exchange_id": exchange_id,
+                        "instrument": instrument_name,
+
+                        "daily": {
+                            "count": 0,
+                            "start_year": None,
+                            "end_year": None
+                        },
+                        "60m": {
+                            "count": 0,
+                            "start_year": None,
+                            "end_year": None
+                        },
+                        "25m": {
+                            "count": 0,
+                            "start_year": None,
+                            "end_year": None
+                        },
+                        "15m": {
+                            "count": 0,
+                            "start_year": None,
+                            "end_year": None
+                        },
+                        "5m": {
+                            "count": 0,
+                            "start_year": None,
+                            "end_year": None
+                        },
+                        "1m": {
+                            "count": 0,
+                            "start_year": None,
+                            "end_year": None
+                        }
                     }
 
                 item = inventory[category][instrument_id]
 
-                # Update overall year range across all timeframes.
-                item["start_year"] = min(
-                    item["start_year"],
-                    first_date.year
-                )
-
-                item["end_year"] = max(
-                    item["end_year"],
-                    last_date.year
-                )
-
-                # Store individual timeframe row count.
+                # Store individual timeframe statistics.
                 item[timeframe] = {
-                        "count": total_rows,
-                        "start_year": first_date.year if first_date else None,
-                        "end_year": last_date.year if last_date else None
+                    "count": total_rows,
+                    "start_year": first_date.year if first_date else None,
+                    "end_year": last_date.year if last_date else None
                 }
 
-    # Add year range to instrument name.
-    for category in inventory:
-
-        for item in inventory[category].values():
-
-            item["instrument"] = (
-                f'{item["instrument"]} '
-                f'({item["start_year"]} - {item["end_year"]})'
-            )
-
+    # Return sorted inventory.
     return {
         "indices": sorted(
             inventory["indices"].values(),

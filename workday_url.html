@@ -635,18 +635,6 @@
 
         <!-- Today data  -->
         <button onclick="loadStockTodayOnly()">Today only (Selected Interval)</button>
-        INDEX INVENTORY
-
-        Instrument Daily 60m 25m 15m 5m 1m
-        NIFTY 50 2500 12000 28000 45000 80000 200000
-        NIFTY BANK 2500 12000 28000 45000 80000 200000
-
-
-        STOCK INVENTORY
-
-        Instrument Daily 60m 25m 15m 5m 1m
-        RELIANCE 2500 12000 28000 45000 80000 200000
-        TCS 2500 12000 28000 45000 80000 200000
         <div id="sStatus" class="status"></div>
         <div id="sProgressWrap" class="download-progress" hidden>
             <div class="progress-info">
@@ -712,6 +700,7 @@
             <table class="db-inventory-table">
                 <thead>
                     <tr>
+                        <th>Exchange ID</th>
                         <th>Instrument</th>
                         <th>Daily</th>
                         <th>60m</th>
@@ -790,25 +779,28 @@
         document.getElementById("start").value = new Date().toLocaleDateString("en-GB");
 
         function showTab(name) {
-
             const tabs = ["Daily", "Hist", "Stock", "Database"];
-
             for (const n of tabs) {
-
                 const panel = document.getElementById("panel" + n);
                 const button = document.getElementById("tabBtn" + n);
-
                 panel.classList.toggle("active", n === name);
-
                 button.classList.toggle("active", n === name);
             }
-
             // Load database statistics when opening Database Monitor.
             if (name === "Database") {
                 loadDatabaseStats();
             }
         }
 
+        function formatInventoryCell(data) {
+            if (!data || data.count === 0) {
+                return "0";
+            }
+
+            const count = data.count.toLocaleString("en-IN");
+
+            return `${count} (${data.start_year} - ${data.end_year})`;
+        }
         function formatBytes(bytes) {
             if (bytes < 1024) return bytes + " B";
             if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
@@ -826,7 +818,7 @@
             if (!Array.isArray(rows) || rows.length === 0) {
                 tbody.innerHTML = `
             <tr>
-                <td colspan="7" class="db-empty">
+                <td colspan="8" class="db-empty">
                     No historical data available.
                 </td>
             </tr>
@@ -834,30 +826,18 @@
                 return;
             }
 
-            tbody.innerHTML = rows.map(item => {
-
-                const values = [
-                    item.daily,
-                    item["60m"],
-                    item["25m"],
-                    item["15m"],
-                    item["5m"],
-                    item["1m"]
-                ];
-
-                return `
-            <tr>
-                <td>${esc(item.instrument)}</td>
-
-                ${values.map(value => `
-                    <td class="${Number(value) > 0 ? "db-count" : "db-zero"}">
-                        ${formatRows(value)}
-                    </td>
-                `).join("")}
-            </tr>
-        `;
-
-            }).join("");
+            tbody.innerHTML = rows.map(item => `
+        <tr>
+            <td>${esc(item.exchange_id)}</td>
+            <td>${esc(item.instrument)}</td>
+            <td>${formatInventoryCell(item.daily)}</td>
+            <td>${formatInventoryCell(item["60m"])}</td>
+            <td>${formatInventoryCell(item["25m"])}</td>
+            <td>${formatInventoryCell(item["15m"])}</td>
+            <td>${formatInventoryCell(item["5m"])}</td>
+            <td>${formatInventoryCell(item["1m"])}</td>
+        </tr>
+    `).join("");
         }
 
 
