@@ -741,6 +741,10 @@
                     return;
                 }
 
+                data.tables.sort((a, b) =>
+                    Number(b.estimated_rows) - Number(a.estimated_rows)
+                );
+
                 // Render parent tables
                 tbody.innerHTML = data.tables.map((t, index) => {
 
@@ -774,17 +778,10 @@
                         ${esc(t.table)}
                     </td>
 
-                    <td>
-                        ${Number(t.estimated_rows).toLocaleString("en-IN")}
-                    </td>
-
+                    <td>${Number(t.estimated_rows).toLocaleString("en-IN")}</td>
                     <td>${esc(t.data_size)}</td>
-
                     <td>${esc(t.index_size)}</td>
-
-                    <td>
-                        <strong>${esc(t.total_size)}</strong>
-                    </td>
+                    <td>${esc(t.total_size)}</td>
 
                 </tr>
             `;
