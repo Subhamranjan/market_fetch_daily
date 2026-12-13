@@ -1,5 +1,9 @@
+/* =====================================================
+   GLOBAL SETTINGS
+   ===================================================== */
+
 * {
-    box-sizing: border-box
+    box-sizing: border-box;
 }
 
 body {
@@ -7,141 +11,216 @@ body {
     max-width: 1000px;
     margin: 24px auto;
     padding: 0 16px;
-    color: #222
+
+    /* Main page text color */
+    color: #222;
 }
 
 button,
 input,
 textarea,
 select {
-    font: inherit
+    font: inherit;
 }
 
 label {
     display: block;
     margin-top: 14px;
-    font-weight: 600
+    font-weight: 600;
 }
 
 input,
 textarea {
     width: 100%;
     padding: 8px;
+
+    /* Input border color */
     border: 1px solid #bbb;
-    border-radius: 4px
+
+    border-radius: 4px;
 }
 
 textarea {
     height: 130px;
-    font-family: monospace
+    font-family: monospace;
 }
+
+
+/* =====================================================
+   BUTTONS
+   ===================================================== */
 
 button {
     margin-top: 12px;
     padding: 9px 15px;
     cursor: pointer;
+
+    /* Button border */
     border: 1px solid #bbb;
+
+    /* Default button background */
     background: #f5f5f5;
-    border-radius: 6px
+
+    border-radius: 6px;
 }
 
 button:hover {
-    background: #e5e7eb
+
+    /* Button background on hover */
+    background: #e5e7eb;
 }
+
+
+/* =====================================================
+   ROW LAYOUT
+   ===================================================== */
 
 .row {
     display: flex;
     gap: 12px;
-    flex-wrap: wrap
+    flex-wrap: wrap;
 }
 
 .row>div {
     flex: 1;
-    min-width: 160px
+    min-width: 160px;
 }
+
+
+/* =====================================================
+   NAVIGATION BAR
+   ===================================================== */
 
 .bar {
     display: flex;
     gap: 8px;
     flex-wrap: wrap;
     align-items: center;
+
+    /* Navigation bottom border */
     border-bottom: 2px solid #ddd;
+
     padding-bottom: 10px;
     position: sticky;
     top: 0;
+
+    /* Sticky navigation background */
     background: white;
-    z-index: 5
+
+    z-index: 5;
 }
 
 .bar button {
-    margin: 0
+    margin: 0;
 }
 
 .bar .spacer {
-    flex: 1
+    flex: 1;
 }
 
+/* Active navigation tab */
 .tab.active {
+
+    /* Active tab background */
     background: #1f2937;
-    color: white
+
+    /* Active tab text */
+    color: white;
 }
+
+
+/* =====================================================
+   TABS / PANELS
+   ===================================================== */
 
 .panel {
-    display: none
+    display: none;
 }
 
 .panel.active {
-    display: block
+    display: block;
 }
+
+
+/* =====================================================
+   STATUS MESSAGES
+   ===================================================== */
 
 .status {
     margin-top: 14px;
     font-size: 14px;
-    overflow-wrap: anywhere
+    overflow-wrap: anywhere;
 }
 
+/* Error message text */
 .err {
-    color: #b91c1c
+    color: #b91c1c;
 }
+
+
+/* =====================================================
+   OUTPUT SECTION
+   ===================================================== */
 
 #out {
     margin-top: 20px;
     padding: 12px;
+
+    /* Output information background */
     background: #f3f4f6;
+
     border-radius: 6px;
-    overflow-wrap: anywhere
+    overflow-wrap: anywhere;
 }
+
+
+/* =====================================================
+   DATA TABLES
+   ===================================================== */
 
 .tablewrap {
     margin-top: 10px;
     overflow: auto;
     max-height: 480px;
-    border: 1px solid #ddd
+
+    /* Table container border */
+    border: 1px solid #ddd;
 }
 
 table {
     border-collapse: collapse;
     font-size: 13px;
-    width: 100%
+    width: 100%;
 }
 
 th,
 td {
+
+    /* Table cell borders */
     border: 1px solid #ddd;
+
     padding: 5px 8px;
     white-space: nowrap;
-    text-align: left
+    text-align: left;
 }
 
 th {
+
+    /* Default table header background */
     background: #f3f4f6;
+
     position: sticky;
-    top: 0
+    top: 0;
 }
+
+
+/* =====================================================
+   SQL / JSON OUTPUT
+   ===================================================== */
 
 .outbox {
     height: 260px;
-    font-size: 12px
+    font-size: 12px;
 }
 
 .outhead {
@@ -149,57 +228,79 @@ th {
     gap: 10px;
     align-items: center;
     margin-top: 25px;
-    flex-wrap: wrap
+    flex-wrap: wrap;
 }
 
 .outhead h3 {
-    margin: 0
+    margin: 0;
 }
 
 .outhead input {
-    width: 180px
+    width: 180px;
 }
 
 .outbtns button {
-    margin-right: 8px
+    margin-right: 8px;
 }
+
+
+/* =====================================================
+   INDEX SELECTION LIST
+   ===================================================== */
 
 .idxlist {
     margin-top: 8px;
     max-height: 280px;
     overflow: auto;
+
+    /* Index list border */
     border: 1px solid #ddd;
+
     border-radius: 6px;
     padding: 8px;
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-    gap: 4px 12px
+    gap: 4px 12px;
 }
 
 .idxlist label {
     margin: 0;
     font-weight: 400;
     font-size: 13px;
-    cursor: pointer
+    cursor: pointer;
 }
 
 .idxlist input {
     width: auto;
-    margin-right: 6px
+    margin-right: 6px;
 }
 
+
+/* =====================================================
+   GENERAL TEXT / SELECT
+   ===================================================== */
+
 small {
-    color: #555
+
+    /* Secondary / helper text */
+    color: #555;
 }
 
 select {
     padding: 8px;
+
+    /* Select input border */
     border: 1px solid #bbb;
+
     border-radius: 4px;
-    width: 100%
+    width: 100%;
 }
 
-/* Download progress bar */
+
+/* =====================================================
+   DOWNLOAD PROGRESS BAR
+   ===================================================== */
+
 .download-progress {
     margin-top: 14px;
     margin-bottom: 14px;
@@ -228,23 +329,38 @@ select {
     -webkit-appearance: none;
 }
 
+/* Progress bar empty track */
 .download-progress progress::-webkit-progress-bar {
+
+    /* Empty progress background */
     background: #e5e7eb;
+
     border-radius: 10px;
 }
 
+/* Progress bar filled portion */
 .download-progress progress::-webkit-progress-value {
+
+    /* Progress indicator blue */
     background: #2563eb;
+
     border-radius: 10px;
     transition: width 0.3s ease;
 }
 
+/* Firefox progress indicator */
 .download-progress progress::-moz-progress-bar {
+
+    /* Progress indicator blue */
     background: #2563eb;
+
     border-radius: 10px;
 }
 
-/* Database Monitor */
+
+/* =====================================================
+   DATABASE MONITOR
+   ===================================================== */
 
 .db-summary {
     display: grid;
@@ -255,14 +371,21 @@ select {
 
 .db-card {
     padding: 16px;
+
+    /* Summary card border */
     border: 1px solid #ddd;
+
     border-radius: 8px;
+
+    /* Summary card background */
     background: #f9fafb;
 }
 
 .db-card h3 {
     margin: 0 0 10px;
     font-size: 14px;
+
+    /* Summary card heading */
     color: #555;
 }
 
@@ -271,6 +394,11 @@ select {
     font-size: 22px;
     font-weight: 700;
 }
+
+
+/* =====================================================
+   DATABASE STORAGE TABLE
+   ===================================================== */
 
 #panelDatabase .tablewrap {
     max-height: 600px;
@@ -281,23 +409,39 @@ select {
 }
 
 #panelDatabase th {
-    background: #1f2937;
+
+    /* Database storage table header background */
+    /* background: #1f2937;*/
+    background: red;
+
+    /* Database storage table header text */
     color: white;
 }
 
-/* Parent table and partition controls */
+
+/* =====================================================
+   PARENT TABLE / PARTITION CONTROLS
+   ===================================================== */
 
 .db-expand-btn {
     margin: 0;
     padding: 4px 10px;
     font-size: 12px;
+
+    /* Expand button border */
     border: 1px solid #9ca3af;
+
     border-radius: 4px;
+
+    /* Expand button background */
     background: #f3f4f6;
+
     cursor: pointer;
 }
 
 .db-expand-btn:hover {
+
+    /* Expand button hover background */
     background: #dbeafe;
 }
 
@@ -307,6 +451,8 @@ select {
 
 .db-partition-row {
     display: none;
+
+    /* Partition row background */
     background: #f9fafb;
 }
 
@@ -318,188 +464,239 @@ select {
     width: 100%;
     min-width: 600px;
     border-collapse: collapse;
+
+    /* Partition table background */
     background: white;
 }
 
 .db-partition-table th {
+
+    /* Partition table header background */
     background: #e5e7eb !important;
+
+    /* Partition table header text */
     color: #222 !important;
+
     position: static;
 }
 
 .db-partition-table td,
 .db-partition-table th {
     padding: 6px 10px;
+
+    /* Partition table cell borders */
     border: 1px solid #ddd;
 }
 
 .db-partition-name {
-    padding-left: 20px !important;
+
+    /* Partition name text */
     color: #4b5563;
+
+    padding-left: 20px !important;
 }
 
-/* Database Monitor layout */
+
+/* =====================================================
+   DATABASE MONITOR SECTION HEADINGS
+   ===================================================== */
 
 .db-section-title {
     margin-top: 35px;
     padding-bottom: 10px;
+
+    /* Section heading underline */
     border-bottom: 2px solid #e5e7eb;
+
     font-size: 21px;
 }
 
 .db-subtitle {
     margin: 22px 0 10px;
     font-size: 16px;
+
+    /* Inventory subsection heading */
     color: #374151;
 }
 
-.db-inventory-table {
-    min-width: 750px !important;
-}
 
-.db-inventory-table th {
-    background: #1f2937;
-    color: white;
-    text-align: center;
-}
+/* =====================================================
+   HISTORICAL DATA INVENTORY – LIGHT THEME
+   ===================================================== */
 
-.db-inventory-table td {
-    text-align: center;
-}
-
-.db-inventory-table td:first-child {
-    text-align: left;
-    font-weight: 600;
-}
-
-.db-inventory-table td:not(:first-child) {
-    font-variant-numeric: tabular-nums;
-}
-
-/* Inventory container */
+/* Inventory table container */
 .db-inventory-table-wrapper {
     width: 100%;
     overflow-x: auto;
-    border: 1px solid #303a35;
+
+    /* Outer border */
+    border: 1px solid #d1d5db;
     border-radius: 10px;
-    background: #151b18;
+
+    /* White background */
+    background: #ffffff;
 }
 
-/* Table */
+/* Inventory table */
 .db-inventory-table {
     width: 100%;
-    min-width: 1050px;
+    min-width: 1050px !important;
+
     border-collapse: separate;
     border-spacing: 0;
     font-size: 12px;
     white-space: nowrap;
+    background: #ffffff;
 }
 
-/* Header */
+/* Inventory header */
 .db-inventory-table thead th {
     position: sticky;
     top: 0;
     z-index: 2;
+
     padding: 13px 14px;
-    background: #222c27;
-    color: #aebdb3;
+
+    /* Header background */
+    background: #f1f3f5;
+
+    /* Header text */
+    color: #000000;
+
     font-size: 10px;
     font-weight: 700;
     letter-spacing: 0.8px;
     text-transform: uppercase;
     text-align: center;
-    border-bottom: 1px solid #3a4840;
+
+    border: 1px solid #d1d5db;
 }
 
-/* Body cells */
+/* Inventory body cells */
 .db-inventory-table tbody td {
     padding: 12px 14px;
-    color: #d5ded8;
+
+    background: #ffffff;
+
     text-align: center;
-    border-bottom: 1px solid #29332d;
+
+    border: 1px solid #e5e7eb;
+
     font-variant-numeric: tabular-nums;
 }
 
-/* Alternating rows */
-.db-inventory-table tbody tr:nth-child(even) {
-    background: #1a211d;
+/* Alternating even rows */
+.db-inventory-table tbody tr:nth-child(even) td {
+    background: #f9fafb;
 }
 
-.db-inventory-table tbody tr:nth-child(odd) {
-    background: #151b18;
+/* Alternating odd rows */
+.db-inventory-table tbody tr:nth-child(odd) td {
+    background: #ffffff;
 }
 
-/* Hover effect */
-.db-inventory-table tbody tr:hover {
-    background: #26332b;
+/* Row hover */
+.db-inventory-table tbody tr:hover td {
+    background: #f0fdf4;
     transition: background 0.15s ease;
 }
 
-/* Remove last row border */
-.db-inventory-table tbody tr:last-child td {
-    border-bottom: none;
-}
-
-/* Exchange ID */
+/* Exchange ID – green */
 .db-inventory-table td:first-child {
-    color: #9caea2;
-    font-weight: 600;
-}
-
-/* Instrument name */
-.db-inventory-table td:nth-child(2) {
-    text-align: left;
-    color: #eef5ef;
-    font-weight: 700;
-    letter-spacing: 0.3px;
-}
-
-/* Available historical data */
-.db-inventory-table td:not(:first-child):not(:nth-child(2)) {
-    color: #b9d9c2;
-}
-
-/* Empty data */
-.db-inventory-table .zero-value {
-    color: #65736a !important;
-}
-
-/* Empty table message */
-.db-inventory-table .db-empty {
-    padding: 25px;
-    color: #849188;
-    text-align: center;
-}
-
-.db-zero {
-    color: #9ca3af;
-}
-
-.db-count {
     color: #15803d;
     font-weight: 600;
 }
 
-.db-empty {
+/* Instrument name – bold black */
+.db-inventory-table td:nth-child(2) {
+    text-align: left;
+    color: #000000;
+    font-weight: 700;
+    letter-spacing: 0.3px;
+}
+
+/* Historical data numbers – green */
+.db-inventory-table td:not(:first-child):not(:nth-child(2)) {
+    color: #15803d;
+    font-weight: 500;
+}
+
+/* Year ranges – black */
+.db-inventory-table td span:not(.zero-value) {
+    color: #000000 !important;
+    font-size: 10px;
+    font-weight: 400;
+}
+
+/* Missing historical data */
+.db-inventory-table .zero-value {
+    color: #9ca3af !important;
+}
+
+/* Empty inventory message */
+.db-inventory-table .db-empty {
     color: #6b7280;
+    background: #ffffff;
+    padding: 25px;
+    text-align: center;
+}
+
+/* Last row border */
+.db-inventory-table tbody tr:last-child td {
+    border-bottom: none;
+}
+
+
+/* =====================================================
+   DATABASE VALUE STATUS COLORS
+   ===================================================== */
+
+/* Zero-value indicator */
+.db-zero {
+
+    /* Zero-value text */
+    color: #9ca3af;
+}
+
+/* Positive / available row count */
+.db-count {
+
+    /* Available count text */
+    color: #15803d;
+
+    font-weight: 600;
+}
+
+/* Empty data message */
+.db-empty {
+
+    /* Empty data text */
+    color: #6b7280;
+
     text-align: center !important;
     padding: 15px;
 }
 
+
+/* =====================================================
+   RESPONSIVE DESIGN
+   ===================================================== */
+
 @media(max-width:600px) {
+
     body {
-        margin: 12px auto
+        margin: 12px auto;
     }
 
     .bar .spacer {
-        display: none
+        display: none;
     }
 
     .bar button {
-        font-size: 12px
+        font-size: 12px;
     }
 
     .row {
-        gap: 4px
+        gap: 4px;
     }
 }
