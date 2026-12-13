@@ -915,6 +915,67 @@ def yahoo_csv(symbol, d_from, d_to, interval="1d"):
                     fmt_num(quote["close"][i], 2), fmt_num(adj[i], 4), fmt_num(quote["volume"][i], 0)])
     return out.getvalue()
 
+def get_database_stats():
+    conn = psycopg2.connect(**DB)
+
+    try:
+        with conn.cursor() as cur:
+
+            # Database summary
+            cur.execute("""
+                SELECT
+                    current_database(),
+                    COUNT(*) AS total_tables,
+                    pg_size_pretty(pg_database_size(current_database())),
+                    ROUND(
+                        pg_database_size(current_database()) / 1024.0 / 1024 / 1024,
+                        2
+                    )
+                FROM information_schema.tables
+                WHERE table_schema = 'public'
+                  AND table_type = 'BASE TABLE';
+            """)
+
+            db_name, total_tables, db_size, db_size_gb = cur.fetchone()
+
+            # Individual table statistics
+            cur.execute("""
+                SELECT
+                    schemaname,
+                    relname,
+                    n_live_tup AS estimated_rows,
+                    pg_size_pretty(pg_table_size(relid)) AS data_size,
+                    pg_size_pretty(pg_indexes_size(relid)) AS index_size,
+                    pg_size_pretty(pg_total_relation_size(relid)) AS total_size,
+                    pg_total_relation_size(relid) AS total_bytes
+                FROM pg_stat_user_tables
+                ORDER BY pg_total_relation_size(relid) DESC;
+            """)
+
+            tables = []
+
+            for row in cur.fetchall():
+                tables.append({
+                    "schema": row[0],
+                    "table": row[1],
+                    "estimated_rows": row[2],
+                    "data_size": row[3],
+                    "index_size": row[4],
+                    "total_size": row[5],
+                    "total_bytes": row[6]
+                })
+
+            return {
+                "database": db_name,
+                "total_tables": total_tables,
+                "database_size": db_size,
+                "database_size_gb": float(db_size_gb),
+                "tables": tables
+            }
+
+    finally:
+        conn.close()
+
 
 class H(SimpleHTTPRequestHandler):
 
@@ -924,13 +985,25 @@ class H(SimpleHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/csv; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+
         if warning:
             self.send_header(
                 "X-Valuation-Warning",
                 warning.encode("ascii", "ignore").decode().replace("\n", " ")[:300]
             )
 
-        # These must run whether or not there is a warning
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_json(self, data, status=200):
+        body = json.dumps(data).encode("utf-8")
+
+        self.send_response(status)
+        self.send_header(
+            "Content-Type",
+            "application/json; charset=utf-8"
+        )
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
@@ -939,9 +1012,21 @@ class H(SimpleHTTPRequestHandler):
         q = urllib.parse.parse_qs(u.query)
 
         # --------------------------------
+        # DATABASE STATISTICS
+        # --------------------------------
+        if u.path == "/db-stats":
+            try:
+                stats = get_database_stats()
+                self.send_json(stats)
+
+            except Exception as e:
+                print("DB STATS ERROR:", e)
+                self.send_error(500, str(e))
+
+        # --------------------------------
         # NSE DAILY CSV
         # --------------------------------
-        if u.path == "/csv":
+        elif u.path == "/csv":
             url = q.get("url", [""])[0]
 
             if not url.startswith("https://archives.nseindia.com/"):
@@ -1046,7 +1131,6 @@ class H(SimpleHTTPRequestHandler):
                 print(f"INDEX HISTORY: {index}, interval={interval}")
 
                 if interval in ("1d", "d", "daily"):
-                    # Existing NSE daily history implementation.
                     text, warning = history_csv(
                         index,
                         start,
@@ -1054,6 +1138,11 @@ class H(SimpleHTTPRequestHandler):
                     )
 
                 else:
+                    if dhan_loader is None:
+                        raise RuntimeError(
+                            f"dhan_loader unavailable: {DHAN_IMPORT_ERROR}"
+                        )
+
                     text = dhan_loader.index_history_csv(
                         index,
                         start,
