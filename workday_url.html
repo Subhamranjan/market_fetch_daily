@@ -252,6 +252,47 @@
             border-radius: 10px;
         }
 
+        /* Database Monitor */
+
+        .db-summary {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+            gap: 12px;
+            margin: 20px 0;
+        }
+
+        .db-card {
+            padding: 16px;
+            border: 1px solid #ddd;
+            border-radius: 8px;
+            background: #f9fafb;
+        }
+
+        .db-card h3 {
+            margin: 0 0 10px;
+            font-size: 14px;
+            color: #555;
+        }
+
+        .db-card p {
+            margin: 0;
+            font-size: 22px;
+            font-weight: 700;
+        }
+
+        #panelDatabase .tablewrap {
+            max-height: 600px;
+        }
+
+        #panelDatabase table {
+            min-width: 650px;
+        }
+
+        #panelDatabase th {
+            background: #1f2937;
+            color: white;
+        }
+
         @media(max-width:600px) {
             body {
                 margin: 12px auto
@@ -278,9 +319,11 @@
         <button class="tab active" id="tabBtnDaily" onclick="showTab('Daily')">Workday + Dynamic URL</button>
         <button class="tab" id="tabBtnHist" onclick="showTab('Hist')">Historical index data</button>
         <button class="tab" id="tabBtnStock" onclick="showTab('Stock')">Dhan stocks (NSE / BSE)</button>
-        <button class="tab-btn" onclick="showTab('database')">Database Monitor</button>
+        <button class="tab" id="tabBtnDatabase" onclick="showTab('Database')">Database Monitor</button>
         <span class="spacer"></span>
-        <button id="fmtBtn" onclick="toggleFormat()">Output: SQL ⇄ JSON</button>
+        <button id="fmtBtn" onclick="toggleFormat()">
+            Output: SQL ⇄ JSON
+        </button>
     </div>
 
     <!-- DAILY CSV -->
@@ -517,30 +560,34 @@
                 <button onclick="uploadDB('s')">Upload to DB</button>
             </div>
         </div>
+    </div>
+    <!-- DATABASE MONITOR -->
+    <div class="panel" id="panelDatabase">
 
-        <div id="database" class="tab-content">
+        <h2>Database Monitor</h2>
+        <p><small>
+                Monitor PostgreSQL database size, table count,
+                estimated rows and storage usage.
+            </small></p>
 
-            <h2>Database Monitor</h2>
-
-            <div class="db-summary">
-                <div class="db-card">
-                    <h3>Database</h3>
-                    <p id="db-name">Loading...</p>
-                </div>
-
-                <div class="db-card">
-                    <h3>Total Tables</h3>
-                    <p id="db-tables">Loading...</p>
-                </div>
-
-                <div class="db-card">
-                    <h3>Database Size</h3>
-                    <p id="db-size">Loading...</p>
-                </div>
+        <div class="db-summary">
+            <div class="db-card">
+                <h3>Database</h3>
+                <p id="db-name">Loading...</p>
             </div>
+            <div class="db-card">
+                <h3>Total Tables</h3>
+                <p id="db-tables">Loading...</p>
+            </div>
+            <div class="db-card">
+                <h3>Database Size</h3>
+                <p id="db-size">Loading...</p>
+            </div>
+        </div>
 
-            <button onclick="loadDatabaseStats()">Refresh</button>
-
+        <button onclick="loadDatabaseStats()">Refresh Statistics</button>
+        <div id="db-status" class="status"></div>
+        <div class="tablewrap">
             <table>
                 <thead>
                     <tr>
@@ -551,17 +598,15 @@
                         <th>Total Size</th>
                     </tr>
                 </thead>
-
                 <tbody id="db-table-body">
                     <tr>
                         <td colspan="5">Loading database statistics...</td>
                     </tr>
                 </tbody>
             </table>
-
         </div>
-    </div>
 
+    </div>
     <script>
         "use strict";
 
@@ -571,9 +616,22 @@
         document.getElementById("start").value = new Date().toLocaleDateString("en-GB");
 
         function showTab(name) {
-            for (const n of ["Daily", "Hist", "Stock"]) {
-                document.getElementById("panel" + n).classList.toggle("active", n === name);
-                document.getElementById("tabBtn" + n).classList.toggle("active", n === name);
+
+            const tabs = ["Daily", "Hist", "Stock", "Database"];
+
+            for (const n of tabs) {
+
+                const panel = document.getElementById("panel" + n);
+                const button = document.getElementById("tabBtn" + n);
+
+                panel.classList.toggle("active", n === name);
+
+                button.classList.toggle("active", n === name);
+            }
+
+            // Load database statistics when opening Database Monitor.
+            if (name === "Database") {
+                loadDatabaseStats();
             }
         }
 
@@ -584,32 +642,77 @@
         }
 
         async function loadDatabaseStats() {
+
+            const status = document.getElementById("db-status");
+            const tbody = document.getElementById("db-table-body");
+
+            status.className = "status";
+            status.textContent = "Fetching database statistics...";
+
+            tbody.innerHTML = `
+        <tr>
+            <td colspan="5">Loading...</td>
+        </tr>
+    `;
+
             try {
+
                 const response = await fetch("/db-stats");
-                if (!response.ok) throw new Error("Database API failed");
+
+                if (!response.ok) {
+                    throw new Error(await errText(response));
+                }
 
                 const data = await response.json();
 
-                document.getElementById("db-name").textContent = data.database;
-                document.getElementById("db-tables").textContent = data.total_tables;
+                // Database summary
+                document.getElementById("db-name").textContent =
+                    data.database;
+
+                document.getElementById("db-tables").textContent =
+                    Number(data.total_tables).toLocaleString("en-IN");
+
                 document.getElementById("db-size").textContent =
                     data.database_size;
 
-                document.getElementById("db-table-body").innerHTML =
-                    data.tables.map(t => `
+                // Table statistics
+                if (!data.tables || data.tables.length === 0) {
+
+                    tbody.innerHTML = `
                 <tr>
-                    <td>${t.table}</td>
+                    <td colspan="5">No tables found.</td>
+                </tr>
+            `;
+
+                } else {
+
+                    tbody.innerHTML = data.tables.map(t => `
+                <tr>
+                    <td>${esc(t.table)}</td>
                     <td>${Number(t.estimated_rows).toLocaleString("en-IN")}</td>
-                    <td>${t.data_size}</td>
-                    <td>${t.index_size}</td>
-                    <td>${t.total_size}</td>
+                    <td>${esc(t.data_size)}</td>
+                    <td>${esc(t.index_size)}</td>
+                    <td><strong>${esc(t.total_size)}</strong></td>
                 </tr>
             `).join("");
 
+                }
+
+                status.textContent =
+                    "Database statistics loaded successfully.";
+
             } catch (error) {
-                console.error(error);
-                document.getElementById("db-table-body").innerHTML =
-                    `<tr><td colspan="5">Failed to load database statistics</td></tr>`;
+
+                console.error("Database monitor error:", error);
+
+                status.className = "status err";
+                status.textContent = "Error: " + error.message;
+
+                tbody.innerHTML = `
+            <tr>
+                <td colspan="5">Failed to load database statistics.</td>
+            </tr>
+        `;
             }
         }
 
