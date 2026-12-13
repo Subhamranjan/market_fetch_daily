@@ -1007,163 +1007,163 @@ class H(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-def do_GET(self):
-    u = urllib.parse.urlparse(self.path)
-    q = urllib.parse.parse_qs(u.query)
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        q = urllib.parse.parse_qs(u.query)
 
-    # --------------------------------
-    # DATABASE STATISTICS
-    # --------------------------------
-    if u.path == "/db-stats":
-        try:
-            stats = get_database_stats()
-            self.send_json(stats)
+        # --------------------------------
+        # DATABASE STATISTICS
+        # --------------------------------
+        if u.path == "/db-stats":
+            try:
+                stats = get_database_stats()
+                self.send_json(stats)
 
-        except Exception as e:
-            print("DB STATS ERROR:", e)
-            self.send_error(500, str(e))
+            except Exception as e:
+                print("DB STATS ERROR:", e)
+                self.send_error(500, str(e))
 
-    # --------------------------------
-    # NSE DAILY CSV
-    # --------------------------------
-    elif u.path == "/csv":
-        url = q.get("url", [""])[0]
+        # --------------------------------
+        # NSE DAILY CSV
+        # --------------------------------
+        elif u.path == "/csv":
+            url = q.get("url", [""])[0]
 
-        if not url.startswith("https://archives.nseindia.com/"):
-            self.send_error(400, "Only archives.nseindia.com allowed")
-            return
+            if not url.startswith("https://archives.nseindia.com/"):
+                self.send_error(400, "Only archives.nseindia.com allowed")
+                return
 
-        try:
-            req = urllib.request.Request(
-                url,
-                headers={
-                    "User-Agent": UA,
-                    "Accept": "text/csv,*/*;q=0.8",
-                    "Referer": "https://www.nseindia.com/"
-                }
-            )
-
-            with urllib.request.urlopen(req, timeout=30) as r:
-                self.send_csv(r.read())
-
-        except urllib.error.HTTPError as e:
-            if e.code in (403, 503):
-                print(
-                    f"NSE answered {e.code} for",
-                    url.rsplit("/", 1)[-1],
-                    "- NSE may be blocking or overloaded."
+            try:
+                req = urllib.request.Request(
+                    url,
+                    headers={
+                        "User-Agent": UA,
+                        "Accept": "text/csv,*/*;q=0.8",
+                        "Referer": "https://www.nseindia.com/"
+                    }
                 )
 
-            self.send_error(502, f"HTTP Error {e.code}: {e.reason}")
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    self.send_csv(r.read())
 
-        except Exception as e:
-            self.send_error(502, str(e))
-
-    # --------------------------------
-    # DHAN STOCK HISTORY / TODAY
-    # --------------------------------
-    elif u.path in ("/stock-history", "/stock-today"):
-        try:
-            if dhan_loader is None:
-                raise RuntimeError(
-                    f"dhan_loader could not be imported: {DHAN_IMPORT_ERROR}"
-                )
-
-            ticker = q["ticker"][0]
-            exchange = q.get("exchange", ["NSE"])[0]
-
-            if u.path == "/stock-today":
-                interval = q.get("interval", ["1d"])[0]
-
-                print(
-                    f"STOCK TODAY: {ticker}, "
-                    f"exchange={exchange}, interval={interval}"
-                )
-
-                self.send_csv(
-                    dhan_loader.today_csv(ticker, exchange, interval)
-                )
-
-            else:
-                self.send_csv(
-                    dhan_loader.history_csv(
-                        ticker,
-                        q["from"][0],
-                        q["to"][0],
-                        q.get("interval", ["1d"])[0],
-                        exchange
+            except urllib.error.HTTPError as e:
+                if e.code in (403, 503):
+                    print(
+                        f"NSE answered {e.code} for",
+                        url.rsplit("/", 1)[-1],
+                        "- NSE may be blocking or overloaded."
                     )
-                )
 
-        except Exception as e:
-            msg = str(e).replace("\n", " ")[:300]
-            print("STOCK ERROR:", msg)
-            self.send_error(502, msg)
+                self.send_error(502, f"HTTP Error {e.code}: {e.reason}")
 
-    # --------------------------------
-    # YAHOO FINANCE
-    # --------------------------------
-    elif u.path == "/yahoo":
-        try:
-            self.send_csv(
-                yahoo_csv(
-                    q["symbol"][0],
-                    q["from"][0],
-                    q["to"][0]
-                )
-            )
+            except Exception as e:
+                self.send_error(502, str(e))
 
-        except Exception as e:
-            msg = str(e).replace("\n", " ")[:300]
-            print("YAHOO ERROR:", msg)
-            self.send_error(502, msg)
-
-    # --------------------------------
-    # NSE HISTORICAL INDEX DATA
-    # --------------------------------
-    elif u.path == "/history":
-        try:
-            index = q["index"][0]
-            start = q["from"][0]
-            end = q["to"][0]
-            interval = q.get("interval", ["1d"])[0].strip()
-
-            print(f"INDEX HISTORY: {index}, interval={interval}")
-
-            if interval in ("1d", "d", "daily"):
-                text, warning = history_csv(
-                    index,
-                    start,
-                    end
-                )
-
-            else:
+        # --------------------------------
+        # DHAN STOCK HISTORY / TODAY
+        # --------------------------------
+        elif u.path in ("/stock-history", "/stock-today"):
+            try:
                 if dhan_loader is None:
                     raise RuntimeError(
-                        f"dhan_loader unavailable: {DHAN_IMPORT_ERROR}"
+                        f"dhan_loader could not be imported: {DHAN_IMPORT_ERROR}"
                     )
 
-                text = dhan_loader.index_history_csv(
-                    index,
-                    start,
-                    end,
-                    interval
+                ticker = q["ticker"][0]
+                exchange = q.get("exchange", ["NSE"])[0]
+
+                if u.path == "/stock-today":
+                    interval = q.get("interval", ["1d"])[0]
+
+                    print(
+                        f"STOCK TODAY: {ticker}, "
+                        f"exchange={exchange}, interval={interval}"
+                    )
+
+                    self.send_csv(
+                        dhan_loader.today_csv(ticker, exchange, interval)
+                    )
+
+                else:
+                    self.send_csv(
+                        dhan_loader.history_csv(
+                            ticker,
+                            q["from"][0],
+                            q["to"][0],
+                            q.get("interval", ["1d"])[0],
+                            exchange
+                        )
+                    )
+
+            except Exception as e:
+                msg = str(e).replace("\n", " ")[:300]
+                print("STOCK ERROR:", msg)
+                self.send_error(502, msg)
+
+        # --------------------------------
+        # YAHOO FINANCE
+        # --------------------------------
+        elif u.path == "/yahoo":
+            try:
+                self.send_csv(
+                    yahoo_csv(
+                        q["symbol"][0],
+                        q["from"][0],
+                        q["to"][0]
+                    )
                 )
 
-                warning = ""
+            except Exception as e:
+                msg = str(e).replace("\n", " ")[:300]
+                print("YAHOO ERROR:", msg)
+                self.send_error(502, msg)
 
-            self.send_csv(text, warning)
+        # --------------------------------
+        # NSE HISTORICAL INDEX DATA
+        # --------------------------------
+        elif u.path == "/history":
+            try:
+                index = q["index"][0]
+                start = q["from"][0]
+                end = q["to"][0]
+                interval = q.get("interval", ["1d"])[0].strip()
 
-        except Exception as e:
-            msg = str(e).replace("\n", " ")[:300]
-            print("HISTORY ERROR:", msg)
-            self.send_error(502, msg)
+                print(f"INDEX HISTORY: {index}, interval={interval}")
 
-    # --------------------------------
-    # DEFAULT FILE SERVER
-    # --------------------------------
-    else:
-        super().do_GET()
+                if interval in ("1d", "d", "daily"):
+                    text, warning = history_csv(
+                        index,
+                        start,
+                        end
+                    )
+
+                else:
+                    if dhan_loader is None:
+                        raise RuntimeError(
+                            f"dhan_loader unavailable: {DHAN_IMPORT_ERROR}"
+                        )
+
+                    text = dhan_loader.index_history_csv(
+                        index,
+                        start,
+                        end,
+                        interval
+                    )
+
+                    warning = ""
+
+                self.send_csv(text, warning)
+
+            except Exception as e:
+                msg = str(e).replace("\n", " ")[:300]
+                print("HISTORY ERROR:", msg)
+                self.send_error(502, msg)
+
+        # --------------------------------
+        # DEFAULT FILE SERVER
+        # --------------------------------
+        else:
+            super().do_GET()
 
     def do_POST(self):
         u = urllib.parse.urlparse(self.path)

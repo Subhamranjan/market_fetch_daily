@@ -12,6 +12,7 @@ venv/
 # Generated data
 dhan_master.csv
 valuation_cache.json
+fix_indent.py
 
 # Backup files
 *.backup
