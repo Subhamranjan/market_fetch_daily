@@ -1,16 +1,3 @@
-"""Run:  python server.py   then open http://localhost:8000/workday_url.html
-Serves the HTML page and fetches NSE data for it (no browser CORS problem).
-  /csv?url=...                       daily index file from archives.nseindia.com
-  /history?index=NIFTY 50&from=dd-mm-yyyy&to=dd-mm-yyyy
-                                     historical index data (merged, oldest first)
-  /stock-history?ticker=RELIANCE&from=yyyy-mm-dd&to=yyyy-mm-dd&interval=1d&exchange=NSE
-                                     NSE/BSE stock candles from the Dhan API (see dhan_loader.py)
-  /stock-today?ticker=RELIANCE&exchange=NSE
-                                     today's candle from Dhan (built from 1-minute data)
-
-Optional but recommended:  pip install requests
-For the stock tab:         pip install requests pandas   (and fill in dhan_loader.py credentials)
-"""
 import csv, gzip, json, re, http.cookiejar, io, os, shutil, subprocess, tempfile, time
 import urllib.request, urllib.parse
 from psycopg2.extensions import adapt
@@ -972,7 +959,7 @@ def get_historical_inventory(cur):
 
             table_name = tables[category]
 
-            # Skip a table if it does not exist.
+            # Check whether the table exists.
             cur.execute(
                 "SELECT to_regclass(%s)",
                 (f"public.{table_name}",)
@@ -981,12 +968,14 @@ def get_historical_inventory(cur):
             if cur.fetchone()[0] is None:
                 continue
 
-            # Get actual candle count for each instrument.
+            # Get row count and date range for each instrument.
             cur.execute(f"""
                 SELECT
                     i.id,
                     COALESCE(i.instrument_name, i.ticker) AS instrument,
-                    COUNT(*) AS total_rows
+                    COUNT(*) AS total_rows,
+                    MIN(h.candle_time) AS first_date,
+                    MAX(h.candle_time) AS last_date
 
                 FROM "{table_name}" h
 
@@ -995,19 +984,30 @@ def get_historical_inventory(cur):
 
                 WHERE i.instrument_type = %s
 
-                GROUP BY i.id, i.instrument_name, i.ticker
+                GROUP BY
+                    i.id,
+                    i.instrument_name,
+                    i.ticker
 
                 HAVING COUNT(*) > 0
 
                 ORDER BY instrument;
             """, (instrument_type,))
 
-            for instrument_id, instrument_name, total_rows in cur.fetchall():
+            for (
+                instrument_id,
+                instrument_name,
+                total_rows,
+                first_date,
+                last_date
+            ) in cur.fetchall():
 
                 if instrument_id not in inventory[category]:
 
                     inventory[category][instrument_id] = {
                         "instrument": instrument_name,
+                        "start_year": first_date.year,
+                        "end_year": last_date.year,
                         "daily": 0,
                         "60m": 0,
                         "25m": 0,
@@ -1016,7 +1016,31 @@ def get_historical_inventory(cur):
                         "1m": 0
                     }
 
-                inventory[category][instrument_id][timeframe] = total_rows
+                item = inventory[category][instrument_id]
+
+                # Update overall year range across all timeframes.
+                item["start_year"] = min(
+                    item["start_year"],
+                    first_date.year
+                )
+
+                item["end_year"] = max(
+                    item["end_year"],
+                    last_date.year
+                )
+
+                # Store individual timeframe row count.
+                item[timeframe] = total_rows
+
+    # Add year range to instrument name.
+    for category in inventory:
+
+        for item in inventory[category].values():
+
+            item["instrument"] = (
+                f'{item["instrument"]} '
+                f'({item["start_year"]} - {item["end_year"]})'
+            )
 
     return {
         "indices": sorted(
@@ -1035,7 +1059,8 @@ def get_database_stats():
 
     try:
         with conn.cursor() as cur:
-
+            # GET HISTORICAL INVENTORY
+            historical_inventory = get_historical_inventory(cur)
             # --------------------------------
             # DATABASE SUMMARY
             # --------------------------------
@@ -1186,14 +1211,14 @@ def get_database_stats():
                     "is_partitioned": has_partitions,
                     "partitions": partitions
                 })
-
             return {
-                "database": db_name,
-                "total_tables": total_tables,
-                "database_size": db_size,
-                "database_size_gb": float(db_size_gb),
-                "tables": tables
-            }
+              "database": db_name,
+              "total_tables": total_tables,
+              "database_size": db_size,
+              "database_size_gb": float(db_size_gb),
+              "historical_inventory": historical_inventory,
+              "tables": tables
+}
 
     finally:
         conn.close()
