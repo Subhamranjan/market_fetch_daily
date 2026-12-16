@@ -69,7 +69,12 @@ def _as_timestamp(value, daily=False):
     return dt
 
 def _ensure_exchange(cur, code):
-    name = "National Stock Exchange of India" if code == "NSE" else "BSE Limited"
+    names = {
+        "NSE": "National Stock Exchange of India",
+        "BSE": "BSE Limited",
+        "MCX": "Multi Commodity Exchange of India",
+    }
+    name = names.get(code, code)
     cur.execute("""INSERT INTO exchanges(exchange_code, exchange_name) VALUES (%s,%s)
                    ON CONFLICT(exchange_code) DO UPDATE SET exchange_name=EXCLUDED.exchange_name
                    RETURNING id""", (code, name))
@@ -114,7 +119,7 @@ def _number(v, required=False):
         return None
     return float(str(v).replace(",", "").strip())
 
-def _store_candles(cur, ticker, exchange, timeframe, columns, rows, kind="EQUITY"):
+def _store_candles(cur, ticker, exchange, timeframe, columns, rows, kind="EQUITY", provider_symbol=None, instrument_name=None):
     is_index = kind == "INDEX"
 
     if is_index:
@@ -171,7 +176,10 @@ def _store_candles(cur, ticker, exchange, timeframe, columns, rows, kind="EQUITY
 
     else:
         # Keep the existing stock instrument behaviour.
-        iid = _instrument(cur, exid, ticker, ticker, kind, ticker)
+        iid = _instrument(
+            cur, exid, ticker, instrument_name or ticker, kind,
+            provider_symbol or ticker
+        )
 
     date_i = _find_col(
         columns, "Date", "Index Date", "candle_time", "timestamp", "index_date"
@@ -192,6 +200,20 @@ def _store_candles(cur, ticker, exchange, timeframe, columns, rows, kind="EQUITY
             f"{ticker}: CSV must contain Date, Open, High, Low and Close "
             f"columns; got {columns}"
         )
+
+    oi_col = _find_col(columns, "Open Interest", "open_interest", "oi")
+    store_open_interest = False
+    if kind == "COMMODITY" and oi_col >= 0:
+        cur.execute("""
+            SELECT EXISTS (
+                SELECT 1
+                FROM information_schema.columns
+                WHERE table_schema = current_schema()
+                  AND table_name = %s
+                  AND column_name = 'open_interest'
+            )
+        """, (table,))
+        store_open_interest = bool(cur.fetchone()[0])
 
     prepared = []
 
@@ -288,7 +310,7 @@ def _store_candles(cur, ticker, exchange, timeframe, columns, rows, kind="EQUITY
                 continue
 
             stamp = _as_timestamp(rawdate, timeframe == "1d")
-            prepared.append((
+            candle = (
                 iid,
                 stamp,
                 _number(_get(row, oi), True),
@@ -296,19 +318,34 @@ def _store_candles(cur, ticker, exchange, timeframe, columns, rows, kind="EQUITY
                 _number(_get(row, lo), True),
                 _number(_get(row, ci), True),
                 int(float(_get(row, vi) or 0)) if vi >= 0 else None
-            ))
+            )
+            if store_open_interest:
+                candle += (
+                    int(float(_get(row, oi_col) or 0)),
+                )
+            prepared.append(candle)
 
         for _, stamp, *_ in prepared:
             _ensure_partition(cur, table, stamp)
 
         if prepared:
-            execute_values(cur, f"""
-                INSERT INTO "{table}" (
-                    instrument_id, candle_time, open, high, low, close, volume
-                )
-                VALUES %s
-                ON CONFLICT (instrument_id, candle_time) DO NOTHING
-            """, prepared, page_size=1000)
+            if store_open_interest:
+                execute_values(cur, f"""
+                    INSERT INTO "{table}" (
+                        instrument_id, candle_time, open, high, low, close,
+                        volume, open_interest
+                    )
+                    VALUES %s
+                    ON CONFLICT (instrument_id, candle_time) DO NOTHING
+                """, prepared, page_size=1000)
+            else:
+                execute_values(cur, f"""
+                    INSERT INTO "{table}" (
+                        instrument_id, candle_time, open, high, low, close, volume
+                    )
+                    VALUES %s
+                    ON CONFLICT (instrument_id, candle_time) DO NOTHING
+                """, prepared, page_size=1000)
 
             inserted = max(cur.rowcount, 0)
         else:
@@ -332,7 +369,8 @@ def _store_candles(cur, ticker, exchange, timeframe, columns, rows, kind="EQUITY
         json.dumps({
             "exchange": exchange,
             "ticker": ticker,
-            "table": table
+            "table": table,
+            "open_interest_stored": store_open_interest if kind == "COMMODITY" else False
         })
     ))
 
@@ -365,9 +403,19 @@ def upload_jobs(jobs):
                         exchange=str(job.get("exchange") or "NSE").upper()
                         timeframe=str(job.get("timeframe") or "1d")
                         if not ticker: raise ValueError("Ticker is missing in upload job")
-                        if exchange not in ("NSE","BSE"): raise ValueError("Exchange must be NSE or BSE")
-                        itype="INDEX" if kind == "index" else "EQUITY"
-                        received, inserted=_store_candles(cur,ticker,exchange,timeframe,columns,rows,itype)
+                        if kind == "commodity":
+                            if exchange != "MCX":
+                                raise ValueError("Commodity uploads must use MCX.")
+                            itype = "COMMODITY"
+                        else:
+                            if exchange not in ("NSE", "BSE"):
+                                raise ValueError("Exchange must be NSE or BSE")
+                            itype = "INDEX" if kind == "index" else "EQUITY"
+                        received, inserted = _store_candles(
+                            cur, ticker, exchange, timeframe, columns, rows, itype,
+                            provider_symbol=job.get("provider_symbol"),
+                            instrument_name=job.get("instrument_name")
+                        )
                         messages.append(f"{ticker} ({exchange}) {timeframe}: {inserted}/{received} candles inserted")
         return "Upload completed. " + "; ".join(messages)
     finally:
@@ -1362,6 +1410,54 @@ class H(SimpleHTTPRequestHandler):
             except Exception as e:
                 msg = str(e).replace("\n", " ")[:300]
                 print("STOCK ERROR:", msg)
+                self.send_error(502, msg)
+
+        # --------------------------------
+        # MCX COMMODITY CONTRACT LOOKUP
+        # --------------------------------
+        elif u.path == "/commodity-contracts":
+            try:
+                if dhan_loader is None:
+                    raise RuntimeError(
+                        f"dhan_loader unavailable: {DHAN_IMPORT_ERROR}"
+                    )
+                contracts = dhan_loader.search_commodity_contracts(
+                    q.get("search", [""])[0]
+                )
+                self.send_json(contracts)
+            except Exception as e:
+                msg = str(e).replace("\\n", " ")[:300]
+                print("COMMODITY CONTRACT ERROR:", msg)
+                self.send_error(502, msg)
+
+        # --------------------------------
+        # MCX COMMODITY HISTORY / TODAY
+        # --------------------------------
+        elif u.path in ("/commodity-history", "/commodity-today"):
+            try:
+                if dhan_loader is None:
+                    raise RuntimeError(
+                        f"dhan_loader unavailable: {DHAN_IMPORT_ERROR}"
+                    )
+                symbol = q["symbol"][0]
+                security_id_value = q["security_id"][0]
+                interval = q.get("interval", ["1d"])[0]
+                if u.path == "/commodity-today":
+                    today = datetime.now(dhan_loader.IST).strftime("%Y-%m-%d")
+                    start = end = today
+                else:
+                    start = q["from"][0]
+                    end = q["to"][0]
+                print(
+                    f"MCX COMMODITY: {symbol}, security_id={security_id_value}, "
+                    f"interval={interval}, from={start}, to={end}"
+                )
+                self.send_csv(dhan_loader.commodity_history_csv(
+                    symbol, security_id_value, start, end, interval
+                ))
+            except Exception as e:
+                msg = str(e).replace("\\n", " ")[:300]
+                print("COMMODITY ERROR:", msg)
                 self.send_error(502, msg)
 
         # --------------------------------

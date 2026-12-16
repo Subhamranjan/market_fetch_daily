@@ -6,7 +6,7 @@ const OUTNAME = { d: "market_daily", h: "index_history", s: "stock_history" };
 document.getElementById("start").value = new Date().toLocaleDateString("en-GB");
 
 function showTab(name) {
-    const tabs = ["Daily", "Hist", "Stock", "Database"];
+    const tabs = ["Daily", "Hist", "Stock", "Commodity", "Database"];
     for (const n of tabs) {
         const panel = document.getElementById("panel" + n);
         const button = document.getElementById("tabBtn" + n);
@@ -401,6 +401,7 @@ function addChangeColumns(rows, minDate) {
 function toggleFormat() {
     outFormat = outFormat === "sql" ? "json" : "sql";
     ["d", "h", "s"].forEach(refreshOut);
+    refreshCommodityOutput();
 }
 const colName = h => String(h ?? "").trim().replace(/^\uFEFF/, "").toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
 const normName = x => String(x ?? "").toLowerCase().replace(/\s+/g, " ").trim();
@@ -1320,6 +1321,175 @@ async function loadStockTodayOnly() {
     await downloadStocks(tickers, today, today, interval, "today's data", true);
 }
 
+
+
+// =====================================================
+// MCX COMMODITY FUTURES
+// =====================================================
+let COMMODITY_CONTRACTS = [];
+let COMMODITY_ROWS = null;
+let COMMODITY_SELECTED = null;
+
+function commodityStatus(message, isError = false) {
+    const el = document.getElementById("cStatus");
+    el.className = "status" + (isError ? " err" : "");
+    el.textContent = message;
+}
+
+async function loadCommodityContracts() {
+    const search = document.getElementById("cSearch").value.trim();
+    commodityStatus("Loading active MCX futures contracts...");
+    try {
+        const response = await fetch("/commodity-contracts?search=" + encodeURIComponent(search));
+        if (!response.ok) throw new Error(await errText(response));
+        COMMODITY_CONTRACTS = await response.json();
+        const select = document.getElementById("cContract");
+        select.innerHTML = COMMODITY_CONTRACTS.map(c => {
+            const label = `${c.name} | ${c.symbol} | Expiry: ${c.expiry || "N/A"} | ID: ${c.security_id}`;
+            return `<option value="${esc(c.security_id)}">${esc(label)}</option>`;
+        }).join("");
+        if (COMMODITY_CONTRACTS.length) {
+            select.selectedIndex = 0;
+            COMMODITY_SELECTED = COMMODITY_CONTRACTS[0];
+            commodityStatus(`Loaded ${COMMODITY_CONTRACTS.length} active MCX futures contracts.`);
+        } else {
+            COMMODITY_SELECTED = null;
+            commodityStatus("No active MCX futures matched the search.", true);
+        }
+    } catch (error) {
+        commodityStatus("Contract lookup failed: " + error.message, true);
+    }
+}
+
+function selectedCommodity() {
+    const id = document.getElementById("cContract").value;
+    return COMMODITY_CONTRACTS.find(c => c.security_id === id) || null;
+}
+
+function renderCommodityTable() {
+    const wrap = document.getElementById("cWrap");
+    if (!COMMODITY_ROWS || COMMODITY_ROWS.length < 2) {
+        wrap.style.display = "none";
+        return;
+    }
+    wrap.innerHTML = tableHTML(COMMODITY_ROWS);
+    wrap.style.display = "block";
+}
+
+function commodityCsv() {
+    return COMMODITY_ROWS ? rowsToCSV(COMMODITY_ROWS) : "";
+}
+
+function refreshCommodityOutput() {
+    const box = document.getElementById("cOutBox");
+    if (!box) return;
+    box.style.display = COMMODITY_ROWS && COMMODITY_ROWS.length > 1 ? "block" : "none";
+    document.getElementById("cOutTitle").textContent = outFormat === "sql" ? "SQL" : "JSON";
+    document.getElementById("cTblWrap").style.display = outFormat === "sql" ? "inline" : "none";
+    const rows = COMMODITY_ROWS || [];
+    const contract = COMMODITY_SELECTED;
+    if (!rows.length || !contract) {
+        document.getElementById("cOut").value = "";
+        return;
+    }
+    const headers = ["ticker", "exchange", "security_id", "expiry", ...rows[0]];
+    const data = rows.slice(1).map(r => [
+        contract.symbol, "MCX", contract.security_id, contract.expiry, ...r
+    ]);
+    const combined = [headers, ...data];
+    try {
+        document.getElementById("cOut").value = outFormat === "sql"
+            ? toSQL(combined, document.getElementById("cTbl").value)
+            : JSON.stringify(toJSON(combined), null, 2);
+    } catch (error) {
+        document.getElementById("cOut").value = "-- Generation error: " + error.message;
+    }
+}
+
+async function downloadCommodity(todayOnly = false) {
+    const contract = selectedCommodity();
+    if (!contract) return commodityStatus("Select an MCX futures contract first.", true);
+
+    const from = todayOnly ? isoDate(new Date()) : document.getElementById("cFrom").value;
+    const to = todayOnly ? from : document.getElementById("cTo").value;
+    const interval = document.getElementById("cInterval").value;
+    if (!from || !to) return commodityStatus("Choose both dates.", true);
+    if (to < from) return commodityStatus("To date must not be before From date.", true);
+
+    COMMODITY_SELECTED = contract;
+    COMMODITY_ROWS = null;
+    document.getElementById("cOutBox").style.display = "none";
+    document.getElementById("cWrap").style.display = "none";
+    commodityStatus(`Downloading ${contract.symbol} (${contract.expiry}) from Dhan...`);
+
+    const endpoint = todayOnly ? "/commodity-today" : "/commodity-history";
+    const params = new URLSearchParams({
+        symbol: contract.symbol,
+        security_id: contract.security_id,
+        interval
+    });
+    if (!todayOnly) {
+        params.set("from", from);
+        params.set("to", to);
+    }
+    try {
+        const response = await fetch(endpoint + "?" + params.toString());
+        if (!response.ok) throw new Error(await errText(response));
+        const csv = await response.text();
+        const rows = parseCSV(csv);
+        if (rows.length < 2) throw new Error("No candle rows returned.");
+        COMMODITY_ROWS = rows;
+        renderCommodityTable();
+        refreshCommodityOutput();
+        commodityStatus(`Downloaded ${rows.length - 1} candles for ${contract.symbol} (${contract.expiry}).`);
+    } catch (error) {
+        commodityStatus("Commodity download failed: " + error.message, true);
+    }
+}
+
+function downloadCommodityCSV() {
+    if (COMMODITY_ROWS) {
+        const contract = COMMODITY_SELECTED;
+        downloadBlob(
+            commodityCsv(),
+            stockTableFor(contract?.symbol || "commodity") + "_history.csv",
+            "text/csv;charset=utf-8"
+        );
+    }
+}
+
+async function uploadCommodityDB() {
+    const contract = COMMODITY_SELECTED;
+    if (!contract || !COMMODITY_ROWS || COMMODITY_ROWS.length < 2) {
+        return commodityStatus("Download commodity data before uploading.", true);
+    }
+    const timeframe = document.getElementById("cInterval").value === "1d"
+        ? "1d" : document.getElementById("cInterval").value + "m";
+    const job = {
+        kind: "commodity",
+        ticker: contract.symbol,
+        exchange: "MCX",
+        timeframe,
+        provider_symbol: contract.security_id,
+        instrument_name: contract.name,
+        columns: COMMODITY_ROWS[0],
+        rows: COMMODITY_ROWS.slice(1).map(r => r.map(cellValue))
+    };
+    if (!confirm(`Upload ${job.rows.length} ${timeframe} candles for ${contract.symbol} to PostgreSQL?`)) return;
+    commodityStatus("Uploading commodity candles to PostgreSQL...");
+    try {
+        const response = await fetch("/upload", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ jobs: [job] })
+        });
+        const message = await response.text();
+        commodityStatus(message, !response.ok);
+    } catch (error) {
+        commodityStatus("Upload failed: " + error.message, true);
+    }
+}
+
 (function init() {
     const today = new Date();
     let d = new Date(today);
@@ -1333,5 +1503,10 @@ async function loadStockTodayOnly() {
     document.getElementById("sFrom").value = isoDate(from);
 
     renderIndexList();
+    const commodityFrom = new Date(today);
+    commodityFrom.setFullYear(commodityFrom.getFullYear() - 1);
+    document.getElementById("cTo").value = isoDate(today);
+    document.getElementById("cFrom").value = isoDate(commodityFrom);
     refreshOut("d"); refreshOut("h"); refreshOut("s");
+    refreshCommodityOutput();
 })();

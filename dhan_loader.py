@@ -61,6 +61,8 @@ PAUSE = 0.3
 
 _master = None
 _index_master = None
+_commodity_contracts = None
+_commodity_contracts_loaded_at = 0
 
 
 class DhanError(Exception):
@@ -178,6 +180,194 @@ def security_id(symbol, exchange="NSE"):
         )
 
     return sid
+
+
+def load_commodity_contracts(force_refresh=False):
+    """
+    Load active MCX commodity futures (FUTCOM) from Dhan's instrument master.
+    Returns rows with security_id, symbol, name, expiry and lot_size.
+    """
+    global _commodity_contracts, _commodity_contracts_loaded_at
+
+    if (
+        _commodity_contracts is not None
+        and not force_refresh
+        and time.time() - _commodity_contracts_loaded_at < 3600
+    ):
+        return _commodity_contracts
+
+    stale = (
+        not os.path.exists(MASTER_CACHE)
+        or time.time() - os.path.getmtime(MASTER_CACHE) > 86400
+    )
+    if stale:
+        response = requests.get(MASTER_URL, timeout=120)
+        response.raise_for_status()
+        with open(MASTER_CACHE, "wb") as file:
+            file.write(response.content)
+
+    df = pd.read_csv(MASTER_CACHE, low_memory=False)
+    required = {
+        "SEM_EXM_EXCH_ID", "SEM_SMST_SECURITY_ID",
+        "SEM_TRADING_SYMBOL", "SEM_INSTRUMENT_NAME", "SEM_EXPIRY_DATE"
+    }
+    missing = required - set(df.columns)
+    if missing:
+        raise DhanError(
+            "Dhan instrument master is missing columns: "
+            + ", ".join(sorted(missing))
+        )
+
+    rows = df[
+        (df["SEM_EXM_EXCH_ID"].astype(str).str.upper() == "MCX")
+        & (df["SEM_INSTRUMENT_NAME"].astype(str).str.upper() == "FUTCOM")
+    ].copy()
+
+    if rows.empty:
+        raise DhanError(
+            "No MCX FUTCOM contracts found in Dhan's instrument master."
+        )
+
+    rows["_expiry"] = pd.to_datetime(
+        rows["SEM_EXPIRY_DATE"], errors="coerce"
+    ).dt.date
+    today = datetime.now(IST).date()
+    rows = rows[rows["_expiry"].notna() & (rows["_expiry"] >= today)]
+
+    contracts = []
+    for _, row in rows.iterrows():
+        symbol = str(row.get("SEM_TRADING_SYMBOL") or "").strip().upper()
+        if not symbol or symbol.lower() == "nan":
+            continue
+
+        sid = str(row["SEM_SMST_SECURITY_ID"]).split(".")[0].strip()
+        custom = str(row.get("SEM_CUSTOM_SYMBOL") or "").strip()
+        if custom.lower() == "nan":
+            custom = ""
+        expiry = row.get("_expiry")
+        lot = row.get("SEM_LOT_UNITS")
+        try:
+            lot = float(lot) if pd.notna(lot) else None
+        except (TypeError, ValueError):
+            lot = None
+
+        contracts.append({
+            "security_id": sid,
+            "symbol": symbol,
+            "name": custom or symbol,
+            "expiry": expiry.isoformat() if expiry else "",
+            "lot_size": lot,
+        })
+
+    # Deduplicate on security ID and keep nearest expiry first.
+    unique = {}
+    for contract in contracts:
+        unique[contract["security_id"]] = contract
+
+    _commodity_contracts = sorted(
+        unique.values(),
+        key=lambda x: (x["symbol"], x["expiry"])
+    )
+    _commodity_contracts_loaded_at = time.time()
+    return _commodity_contracts
+
+
+def search_commodity_contracts(query=""):
+    """Return active MCX futures, optionally filtered by symbol or name."""
+    q = str(query or "").strip().upper()
+    contracts = load_commodity_contracts()
+    if not q:
+        return contracts
+    return [
+        item for item in contracts
+        if q in item["symbol"] or q in item["name"].upper()
+    ]
+
+
+def fetch_commodity(symbol, security_id_value, start, end, interval="1d"):
+    """
+    Fetch MCX FUTCOM candles for one active contract.
+    Intraday requests are chunked to stay within Dhan's 90-day request window.
+    """
+    interval = str(interval).strip().lower().rstrip("m")
+    start_dt = datetime.strptime(start, "%Y-%m-%d")
+    end_dt = datetime.strptime(end, "%Y-%m-%d")
+    if end_dt < start_dt:
+        raise DhanError("End date must be on or after start date.")
+
+    if interval in DAILY_INTERVALS:
+        data = _post(HIST_URL, {
+            "securityId": str(security_id_value),
+            "exchangeSegment": "MCX_COMM",
+            "instrument": "FUTCOM",
+            "expiryCode": 0,
+            "oi": True,
+            "fromDate": start,
+            "toDate": (end_dt + timedelta(days=1)).strftime("%Y-%m-%d"),
+        })
+        df = _frame(data)
+        if df.empty:
+            return df
+        df = df[
+            (df["ts"].dt.strftime("%Y-%m-%d") >= start)
+            & (df["ts"].dt.strftime("%Y-%m-%d") <= end)
+        ]
+    else:
+        if interval not in INTRADAY_INTERVALS:
+            raise DhanError(
+                "Commodity interval must be 1d, 1, 5, 15, 25 or 60 minutes."
+            )
+        frames = []
+        current = start_dt
+        while current <= end_dt:
+            chunk_end = min(current + timedelta(days=85), end_dt)
+            data = _post(INTRA_URL, {
+                "securityId": str(security_id_value),
+                "exchangeSegment": "MCX_COMM",
+                "instrument": "FUTCOM",
+                "interval": interval,
+                "oi": True,
+                "fromDate": current.strftime("%Y-%m-%d") + " 09:00:00",
+                "toDate": chunk_end.strftime("%Y-%m-%d") + " 23:59:00",
+            })
+            frames.append(_frame(data))
+            current = chunk_end + timedelta(days=1)
+            if current <= end_dt:
+                time.sleep(PAUSE)
+        df = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
+    if df.empty:
+        return df
+    df["ts"] = pd.to_datetime(df["ts"], errors="coerce")
+    return (
+        df.dropna(subset=["ts"])
+        .drop_duplicates("ts")
+        .sort_values("ts")
+        .reset_index(drop=True)
+    )
+
+
+def commodity_history_csv(symbol, security_id_value, start, end, interval="1d"):
+    """CSV output for MCX commodity history."""
+    df = fetch_commodity(symbol, security_id_value, start, end, interval)
+    if df.empty:
+        raise DhanError(
+            f"No MCX candles returned for {symbol} between {start} and {end}. "
+            "Check that the contract is active and the selected dates are supported."
+        )
+
+    output = pd.DataFrame({
+        "Date": df["ts"].dt.strftime("%Y-%m-%d" if interval in DAILY_INTERVALS else "%Y-%m-%d %H:%M:%S"),
+        "Open": df["open"],
+        "High": df["high"],
+        "Low": df["low"],
+        "Close": df["close"],
+        "Volume": df["volume"].fillna(0).astype("int64"),
+    })
+    if "open_interest" in df.columns:
+        output["Open Interest"] = df["open_interest"].fillna(0).astype("int64")
+    return output.to_csv(index=False)
+
 
 def _index_key(value):
     """Normalize index names for matching."""
@@ -438,6 +628,10 @@ def _frame(data):
         raise DhanError("Dhan returned candle arrays with different lengths.")
 
     df = pd.DataFrame({key: data[key] for key in columns})
+
+    # Dhan may include open interest for futures when oi=True.
+    if "open_interest" in data and len(data["open_interest"]) == len(df):
+        df["open_interest"] = pd.to_numeric(data["open_interest"], errors="coerce")
 
     if df.empty:
         return pd.DataFrame(columns=["open", "high", "low", "close", "volume", "ts"])

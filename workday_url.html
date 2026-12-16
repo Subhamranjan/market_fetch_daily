@@ -24,6 +24,10 @@
             Dhan stocks (NSE / BSE)
         </button>
 
+        <button class="tab" id="tabBtnCommodity" onclick="showTab('Commodity')">
+            MCX Commodity Data
+        </button>
+
         <button class="tab" id="tabBtnDatabase" onclick="showTab('Database')">
             Database Monitor
         </button>
@@ -341,6 +345,89 @@
                 <button onclick="uploadDB('s')">Upload to DB</button>
             </div>
 
+        </div>
+    </div>
+
+
+    <!-- ================================================= -->
+    <!-- MCX COMMODITY FUTURES -->
+    <!-- ================================================= -->
+
+    <div class="panel" id="panelCommodity">
+
+        <h2>MCX Commodity Futures (Dhan API)</h2>
+
+        <p>
+            <small>
+                Select an active MCX futures contract from Dhan's instrument master.
+                Intraday history is available only for active contracts; expired-contract
+                intraday candles are not provided by Dhan. Daily data uses the selected
+                contract's security ID.
+            </small>
+        </p>
+
+        <div class="row">
+            <div>
+                <label>Search commodity / contract</label>
+                <input id="cSearch" placeholder="Gold, Silver, Crude Oil, Natural Gas..."
+                    onkeydown="if(event.key==='Enter') loadCommodityContracts()">
+            </div>
+            <div>
+                <label>&nbsp;</label>
+                <button onclick="loadCommodityContracts()">Load MCX contracts</button>
+            </div>
+        </div>
+
+        <label>Active MCX futures contract</label>
+        <select id="cContract" onchange="COMMODITY_SELECTED=selectedCommodity()">
+            <option value="">Load contracts first</option>
+        </select>
+
+        <div class="row">
+            <div>
+                <label>From</label>
+                <input id="cFrom" type="date">
+            </div>
+            <div>
+                <label>To (inclusive)</label>
+                <input id="cTo" type="date">
+            </div>
+            <div>
+                <label>Interval</label>
+                <select id="cInterval">
+                    <option value="1d">Daily</option>
+                    <option value="60">60 minutes</option>
+                    <option value="25">25 minutes</option>
+                    <option value="15">15 minutes</option>
+                    <option value="5">5 minutes</option>
+                    <option value="1">1 minute</option>
+                </select>
+            </div>
+        </div>
+
+        <button onclick="downloadCommodity(false)">Download commodity history</button>
+        <button onclick="downloadCommodity(true)">Today only</button>
+
+        <div id="cStatus" class="status"></div>
+        <div id="cWrap" class="tablewrap" style="display:none"></div>
+
+        <div id="cOutBox" style="display:none">
+            <div class="outhead">
+                <h3 id="cOutTitle">SQL</h3>
+                <span id="cTblWrap">
+                    Table:
+                    <input id="cTbl" value="market_commodity" oninput="refreshCommodityOutput()">
+                </span>
+            </div>
+            <textarea id="cOut" class="outbox" readonly></textarea>
+            <div class="outbtns">
+                <button onclick="copyText(document.getElementById('cOut').value)">Copy</button>
+                <button
+                    onclick="downloadBlob(document.getElementById('cOut').value, 'commodity_data.' + (outFormat==='sql'?'sql':'json'), outFormat==='sql'?'text/plain;charset=utf-8':'application/json')">Download
+                    SQL / JSON</button>
+                <button onclick="downloadCommodityCSV()">Save CSV</button>
+                <button onclick="uploadCommodityDB()">Upload to DB</button>
+            </div>
         </div>
     </div>
 
