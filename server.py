@@ -4,7 +4,7 @@ from psycopg2.extensions import adapt
 from dotenv import load_dotenv
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 from datetime import datetime, timedelta
-from http.server import SimpleHTTPRequestHandler, HTTPServer
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 try:
     import requests
@@ -1483,4 +1483,10 @@ if __name__ == "__main__":
 
     print("Open http://localhost:8000/workday_url.html")
 
-    HTTPServer(("0.0.0.0", 8000), H).serve_forever()
+server = ThreadingHTTPServer(("0.0.0.0", 8000), H)
+server.daemon_threads = True
+server.request_queue_size = 32
+
+print("Server running at http://0.0.0.0:8000")
+
+server.serve_forever()
