@@ -114,16 +114,22 @@ async function loadDatabaseStats() {
 
         const inventory = data.historical_inventory || {};
 
+        // Index inventory
         renderInventory(
             "db-index-inventory",
             inventory.indices || []
         );
 
+        // Stock inventory
         renderInventory(
             "db-stock-inventory",
             inventory.stocks || []
         );
 
+        // Commodity inventory
+        renderCommodityInventory(
+            inventory.commodities || []
+        );
         // --------------------------------
         // DATABASE STORAGE MONITOR
         // Only estimated_rows > 0
@@ -703,6 +709,38 @@ function renderIndexList() {
     ).join("") || "<i>No match</i>";
     updateCount();
 }
+
+function renderCommodityInventory(rows) {
+
+    const tbody = document.getElementById("db-commodity-inventory");
+
+    if (!Array.isArray(rows) || rows.length === 0) {
+        tbody.innerHTML = `
+            <tr>
+                <td colspan="10" class="db-empty">
+                    No commodity historical data available.
+                </td>
+            </tr>
+        `;
+        return;
+    }
+
+    tbody.innerHTML = rows.map(item => `
+        <tr>
+            <td>${esc(item.exchange_id)}</td>
+            <td>${esc(item.commodity)}</td>
+            <td>${esc(item.contract)}</td>
+            <td>${esc(item.expiry || "—")}</td>
+            <td>${formatInventoryCell(item.daily)}</td>
+            <td>${formatInventoryCell(item["60m"])}</td>
+            <td>${formatInventoryCell(item["25m"])}</td>
+            <td>${formatInventoryCell(item["15m"])}</td>
+            <td>${formatInventoryCell(item["5m"])}</td>
+            <td>${formatInventoryCell(item["1m"])}</td>
+        </tr>
+    `).join("");
+}
+
 function toggleIndex(n, on) { if (on) sel.add(normName(n)); else sel.delete(normName(n)); renderIndexList(); refreshOut("d"); }
 function pickAll(on) {
     const f = normName(document.getElementById("idxFilter").value);
