@@ -964,44 +964,67 @@ def pg_size_pretty(size_bytes):
 
 def get_historical_inventory(cur):
 
+    # -------------------------------------------------
+    # HISTORICAL DATA TABLE MAPPING
+    # -------------------------------------------------
+    # Indices use indices_* tables.
+    # Stocks and commodities share market_* tables.
+    # -------------------------------------------------
+
     timeframe_tables = {
         "daily": {
             "indices": "indices_daily",
-            "stocks": "market_daily"
+            "stocks": "market_daily",
+            "commodities": "market_daily"
         },
         "60m": {
             "indices": "indices_60min",
-            "stocks": "market_60min"
+            "stocks": "market_60min",
+            "commodities": "market_60min"
         },
         "25m": {
             "indices": "indices_25min",
-            "stocks": "market_25min"
+            "stocks": "market_25min",
+            "commodities": "market_25min"
         },
         "15m": {
             "indices": "indices_15min",
-            "stocks": "market_15min"
+            "stocks": "market_15min",
+            "commodities": "market_15min"
         },
         "5m": {
             "indices": "indices_5min",
-            "stocks": "market_5min"
+            "stocks": "market_5min",
+            "commodities": "market_5min"
         },
         "1m": {
             "indices": "indices_1min",
-            "stocks": "market_1min"
+            "stocks": "market_1min",
+            "commodities": "market_1min"
         }
     }
 
-    inventory = {
-        "indices": {},
-        "stocks": {}
-    }
+    # -------------------------------------------------
+    # INSTRUMENT CATEGORIES
+    # -------------------------------------------------
 
     instrument_types = {
         "indices": "INDEX",
-        "stocks": "EQUITY"
+        "stocks": "EQUITY",
+        "commodities": "COMMODITY"
     }
 
     timeframes = ["daily", "60m", "25m", "15m", "5m", "1m"]
+
+    # Separate inventory for each instrument category.
+    inventory = {
+        category: {}
+        for category in instrument_types
+    }
+
+    # -------------------------------------------------
+    # PROCESS EACH CATEGORY AND TIMEFRAME
+    # -------------------------------------------------
 
     for category, instrument_type in instrument_types.items():
 
@@ -1009,7 +1032,7 @@ def get_historical_inventory(cur):
 
             table_name = tables[category]
 
-            # Check whether table exists.
+            # Check whether the historical table exists.
             cur.execute(
                 "SELECT to_regclass(%s)",
                 (f"public.{table_name}",)
@@ -1018,11 +1041,18 @@ def get_historical_inventory(cur):
             if cur.fetchone()[0] is None:
                 continue
 
-            # Retrieve instrument information and timeframe statistics.
+            # -------------------------------------------------
+            # FETCH INSTRUMENT HISTORY STATISTICS
+            # -------------------------------------------------
+            # Group by instrument so that every contract receives
+            # its own historical data statistics.
+            # -------------------------------------------------
+
             cur.execute(f"""
                 SELECT
                     i.id,
                     i.exchange_id,
+                    i.ticker,
                     COALESCE(i.instrument_name, i.ticker) AS instrument,
                     COUNT(*) AS total_rows,
                     MIN(h.candle_time) AS first_date,
@@ -1038,8 +1068,8 @@ def get_historical_inventory(cur):
                 GROUP BY
                     i.id,
                     i.exchange_id,
-                    i.instrument_name,
-                    i.ticker
+                    i.ticker,
+                    i.instrument_name
 
                 HAVING COUNT(*) > 0
 
@@ -1051,70 +1081,118 @@ def get_historical_inventory(cur):
             for (
                 instrument_id,
                 exchange_id,
+                ticker,
                 instrument_name,
                 total_rows,
                 first_date,
                 last_date
             ) in rows:
 
-                # Initialize instrument only once.
+                # -------------------------------------------------
+                # INITIALIZE INSTRUMENT
+                # -------------------------------------------------
+
                 if instrument_id not in inventory[category]:
 
-                    inventory[category][instrument_id] = {
+                    item = {
                         "id": instrument_id,
                         "exchange_id": exchange_id,
-                        "instrument": instrument_name,
+                        "instrument": instrument_name
+                    }
 
-                        "daily": {
-                            "count": 0,
-                            "start_year": None,
-                            "end_year": None
-                        },
-                        "60m": {
-                            "count": 0,
-                            "start_year": None,
-                            "end_year": None
-                        },
-                        "25m": {
-                            "count": 0,
-                            "start_year": None,
-                            "end_year": None
-                        },
-                        "15m": {
-                            "count": 0,
-                            "start_year": None,
-                            "end_year": None
-                        },
-                        "5m": {
-                            "count": 0,
-                            "start_year": None,
-                            "end_year": None
-                        },
-                        "1m": {
+                    # Initialize all timeframe statistics.
+                    for tf in timeframes:
+                        item[tf] = {
                             "count": 0,
                             "start_year": None,
                             "end_year": None
                         }
-                    }
+
+                    # -------------------------------------------------
+                    # COMMODITY INFORMATION
+                    # -------------------------------------------------
+                    # Example ticker:
+                    # GOLDPETAL-31DEC2026-FUT
+                    #
+                    # Commodity: GOLDPETAL
+                    # Contract: GOLDPETAL DEC FUT
+                    # Expiry: 31DEC2026
+                    # -------------------------------------------------
+
+                    if category == "commodities":
+
+                        ticker = str(ticker or "").strip().upper()
+
+                        # Extract expiry from the ticker.
+                        expiry = None
+
+                        import re
+
+                        match = re.search(
+                            r"-(\d{2}[A-Z]{3}\d{4})-FUT$",
+                            ticker
+                        )
+
+                        if match:
+                            expiry_code = match.group(1)
+
+                            try:
+                                from datetime import datetime
+
+                                expiry = datetime.strptime(
+                                    expiry_code,
+                                    "%d%b%Y"
+                                ).strftime("%Y-%m-%d")
+
+                            except ValueError:
+                                expiry = expiry_code
+
+                        # Remove expiry and FUT suffix to get commodity name.
+                        commodity = re.sub(
+                            r"-\d{2}[A-Z]{3}\d{4}-FUT$",
+                            "",
+                            ticker
+                        )
+
+                        item["commodity"] = commodity
+                        item["contract"] = instrument_name
+                        item["expiry"] = expiry
+
+                    inventory[category][instrument_id] = item
+
+                # -------------------------------------------------
+                # UPDATE TIMEFRAME STATISTICS
+                # -------------------------------------------------
 
                 item = inventory[category][instrument_id]
 
-                # Store individual timeframe statistics.
                 item[timeframe] = {
                     "count": total_rows,
                     "start_year": first_date.year if first_date else None,
                     "end_year": last_date.year if last_date else None
                 }
 
-    # Return sorted inventory.
+    # -------------------------------------------------
+    # RETURN SORTED INVENTORY
+    # -------------------------------------------------
+
     return {
         "indices": sorted(
             inventory["indices"].values(),
             key=lambda x: x["instrument"]
         ),
+
         "stocks": sorted(
             inventory["stocks"].values(),
             key=lambda x: x["instrument"]
+        ),
+
+        "commodities": sorted(
+            inventory["commodities"].values(),
+            key=lambda x: (
+                x["commodity"],
+                x["expiry"] or ""
+            )
         )
     }
 
