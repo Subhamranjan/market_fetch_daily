@@ -22,7 +22,8 @@ except Exception as _e:                      # e.g. pandas not installed, or fil
     DHAN_IMPORT_ERROR = _e
 
 DB = dict(
-    host=os.getenv("PGHOST", "192.168.1.11"),
+    #host=os.getenv("PGHOST", "192.168.1.11"),
+    host=os.getenv("PGHOST", "127.0.0.1"),
     port=int(os.getenv("PGPORT", "5432")),
     dbname=os.getenv("PGDATABASE", "quant_trading"),
     user=os.getenv("PGUSER", "thzsrx"),
