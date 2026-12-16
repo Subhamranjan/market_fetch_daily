@@ -6,27 +6,24 @@ const OUTNAME = { d: "market_daily", h: "index_history", s: "stock_history" };
 document.getElementById("start").value = new Date().toLocaleDateString("en-GB");
 
 function showTab(name) {
-
     const tabs = ["Daily", "Hist", "Stock", "Commodity", "Database"];
 
-    // Prevent invalid tab names from hiding every panel.
     if (!tabs.includes(name)) {
-        console.error("Invalid tab name:", name);
+        console.error("Invalid tab:", name);
         return;
     }
 
-    for (const n of tabs) {
-
-        const panel = document.getElementById("panel" + n);
-        const button = document.getElementById("tabBtn" + n);
+    for (const tab of tabs) {
+        const panel = document.getElementById("panel" + tab);
+        const button = document.getElementById("tabBtn" + tab);
 
         if (!panel || !button) {
-            console.error("Missing tab elements:", n);
+            console.error("Missing tab elements:", tab);
             continue;
         }
 
-        panel.classList.toggle("active", n === name);
-        button.classList.toggle("active", n === name);
+        panel.classList.toggle("active", tab === name);
+        button.classList.toggle("active", tab === name);
     }
 
     if (name === "Database") {
@@ -1526,10 +1523,16 @@ async function uploadCommodityDB() {
     refreshCommodityOutput();
 })();
 
-// Initialize the default tab.
-document.addEventListener("DOMContentLoaded", () => {
+function initializeApp() {
     showTab("Daily");
-});
+    initializeDhanCountdown();
+}
+
+if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", initializeApp);
+} else {
+    initializeApp();
+}
 
 /* =====================================================
    DHAN ACCESS TOKEN - 24 HOUR COUNTDOWN

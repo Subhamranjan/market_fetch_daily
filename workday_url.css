@@ -700,3 +700,37 @@ select {
         gap: 4px;
     }
 }
+
+/* =====================================================
+   NAVIGATION BAR LAYOUT
+   ===================================================== */
+
+.bar {
+    display: flex;
+    align-items: center;
+    flex-wrap: nowrap;
+    gap: 8px;
+    width: 100%;
+    overflow-x: auto;
+    padding-bottom: 8px;
+}
+
+.bar .tab {
+    flex: 0 0 auto;
+    white-space: nowrap;
+}
+
+.bar .spacer {
+    flex: 1 1 auto;
+    min-width: 10px;
+}
+
+.dhan-token-box {
+    flex: 0 0 auto;
+    white-space: nowrap;
+}
+
+#fmtBtn {
+    flex: 0 0 auto;
+    white-space: nowrap;
+}
