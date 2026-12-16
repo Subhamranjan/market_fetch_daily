@@ -1525,7 +1525,7 @@ async function uploadCommodityDB() {
 
 function initializeApp() {
     showTab("Daily");
-    initializeDhanCountdown();
+    //    initializeDhanCountdown();
 }
 
 if (document.readyState === "loading") {
@@ -1534,143 +1534,143 @@ if (document.readyState === "loading") {
     initializeApp();
 }
 
-// /* =====================================================
-//    DHAN ACCESS TOKEN - 24 HOUR COUNTDOWN
-//    ===================================================== */
-//
-// const DHAN_TOKEN_DURATION = 24 * 60 * 60 * 1000;
-//
-// const DHAN_EXPIRY_KEY = "dhan_token_expiry";
-//
-// let dhanCountdownInterval = null;
-//
-//
-// // Start or reset the 24-hour countdown
-// function startDhanCountdown() {
-//
-//     const confirmed = confirm(
-//         "Have you generated a new Dhan access token?\n\n" +
-//         "This will start a new 24-hour countdown."
-//     );
-//
-//     if (!confirmed) return;
-//
-//     const expiryTime = Date.now() + DHAN_TOKEN_DURATION;
-//
-//     localStorage.setItem(DHAN_EXPIRY_KEY, expiryTime);
-//
-//     updateDhanCountdown();
-//
-//     if (dhanCountdownInterval) {
-//         clearInterval(dhanCountdownInterval);
-//     }
-//
-//     dhanCountdownInterval = setInterval(
-//         updateDhanCountdown,
-//         1000
-//     );
-// }
-//
-//
-// // Update countdown display
-// function updateDhanCountdown() {
-//
-//     const display = document.getElementById("dhanCountdown");
-//     const button = document.getElementById("dhanResetBtn");
-//
-//     if (!display) return;
-//
-//     const expiryTime = Number(
-//         localStorage.getItem(DHAN_EXPIRY_KEY)
-//     );
-//
-//     // Timer has not been started
-//     if (!expiryTime || !Number.isFinite(expiryTime)) {
-//
-//         display.textContent = "Dhan Key: Not Started";
-//         display.className = "dhan-countdown";
-//
-//         if (button) {
-//             button.textContent = "Start 24H Timer";
-//         }
-//
-//         return;
-//     }
-//
-//     const remaining = expiryTime - Date.now();
-//
-//     // Token expiry reached
-//     if (remaining <= 0) {
-//
-//         display.textContent = "Dhan Key: EXPIRED";
-//         display.className = "dhan-countdown expired";
-//
-//         if (button) {
-//             button.textContent = "Reset 24H Timer";
-//         }
-//
-//         clearInterval(dhanCountdownInterval);
-//
-//         return;
-//     }
-//
-//     // Calculate remaining time
-//     const hours = Math.floor(remaining / (1000 * 60 * 60));
-//
-//     const minutes = Math.floor(
-//         (remaining % (1000 * 60 * 60)) / (1000 * 60)
-//     );
-//
-//     const seconds = Math.floor(
-//         (remaining % (1000 * 60)) / 1000
-//     );
-//
-//     const format = (value) =>
-//         String(value).padStart(2, "0");
-//
-//     display.textContent =
-//         `Dhan Key: ${format(hours)}:${format(minutes)}:${format(seconds)}`;
-//
-//     // Warning when less than 2 hours remain
-//     if (remaining <= 2 * 60 * 60 * 1000) {
-//
-//         display.className = "dhan-countdown warning";
-//
-//     } else {
-//
-//         display.className = "dhan-countdown";
-//     }
-//
-//     if (button) {
-//         button.textContent = "Reset 24H Timer";
-//     }
-// }
-//
-//
-// // Initialize countdown when page loads
-// function initializeDhanCountdown() {
-//
-//     updateDhanCountdown();
-//
-//     if (dhanCountdownInterval) {
-//         clearInterval(dhanCountdownInterval);
-//     }
-//
-//     dhanCountdownInterval = setInterval(
-//         updateDhanCountdown,
-//         1000
-//     );
-// }
-//
-// if (document.readyState === "loading") {
-//
-//     document.addEventListener(
-//         "DOMContentLoaded",
-//         initializeDhanCountdown
-//     );
-//
-// } else {
-//
-//     initializeDhanCountdown();
-// }
-//
+/* =====================================================
+   DHAN ACCESS TOKEN - 24 HOUR COUNTDOWN
+   ===================================================== */
+
+const DHAN_TOKEN_DURATION = 24 * 60 * 60 * 1000;
+
+const DHAN_EXPIRY_KEY = "dhan_token_expiry";
+
+let dhanCountdownInterval = null;
+
+
+// Start or reset the 24-hour countdown
+function startDhanCountdown() {
+
+    const confirmed = confirm(
+        "Have you generated a new Dhan access token?\n\n" +
+        "This will start a new 24-hour countdown."
+    );
+
+    if (!confirmed) return;
+
+    const expiryTime = Date.now() + DHAN_TOKEN_DURATION;
+
+    localStorage.setItem(DHAN_EXPIRY_KEY, expiryTime);
+
+    updateDhanCountdown();
+
+    if (dhanCountdownInterval) {
+        clearInterval(dhanCountdownInterval);
+    }
+
+    dhanCountdownInterval = setInterval(
+        updateDhanCountdown,
+        1000
+    );
+}
+
+
+// Update countdown display
+function updateDhanCountdown() {
+
+    const display = document.getElementById("dhanCountdown");
+    const button = document.getElementById("dhanResetBtn");
+
+    if (!display) return;
+
+    const expiryTime = Number(
+        localStorage.getItem(DHAN_EXPIRY_KEY)
+    );
+
+    // Timer has not been started
+    if (!expiryTime || !Number.isFinite(expiryTime)) {
+
+        display.textContent = "Dhan Key: Not Started";
+        display.className = "dhan-countdown";
+
+        if (button) {
+            button.textContent = "Start 24H Timer";
+        }
+
+        return;
+    }
+
+    const remaining = expiryTime - Date.now();
+
+    // Token expiry reached
+    if (remaining <= 0) {
+
+        display.textContent = "Dhan Key: EXPIRED";
+        display.className = "dhan-countdown expired";
+
+        if (button) {
+            button.textContent = "Reset 24H Timer";
+        }
+
+        clearInterval(dhanCountdownInterval);
+
+        return;
+    }
+
+    // Calculate remaining time
+    const hours = Math.floor(remaining / (1000 * 60 * 60));
+
+    const minutes = Math.floor(
+        (remaining % (1000 * 60 * 60)) / (1000 * 60)
+    );
+
+    const seconds = Math.floor(
+        (remaining % (1000 * 60)) / 1000
+    );
+
+    const format = (value) =>
+        String(value).padStart(2, "0");
+
+    display.textContent =
+        `Dhan Key: ${format(hours)}:${format(minutes)}:${format(seconds)}`;
+
+    // Warning when less than 2 hours remain
+    if (remaining <= 2 * 60 * 60 * 1000) {
+
+        display.className = "dhan-countdown warning";
+
+    } else {
+
+        display.className = "dhan-countdown";
+    }
+
+    if (button) {
+        button.textContent = "Reset 24H Timer";
+    }
+}
+
+
+// Initialize countdown when page loads
+function initializeDhanCountdown() {
+
+    updateDhanCountdown();
+
+    if (dhanCountdownInterval) {
+        clearInterval(dhanCountdownInterval);
+    }
+
+    dhanCountdownInterval = setInterval(
+        updateDhanCountdown,
+        1000
+    );
+}
+
+if (document.readyState === "loading") {
+
+    document.addEventListener(
+        "DOMContentLoaded",
+        initializeDhanCountdown
+    );
+
+} else {
+
+    initializeDhanCountdown();
+}
+

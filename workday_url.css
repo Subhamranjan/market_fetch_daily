@@ -734,3 +734,35 @@ select {
     flex: 0 0 auto;
     white-space: nowrap;
 }
+
+/* =====================================================
+   DHAN TOKEN COUNTDOWN
+   ===================================================== */
+
+.dhan-token-box {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-left: 15px;
+}
+
+.dhan-countdown {
+    font-size: 13px;
+    font-weight: 600;
+    white-space: nowrap;
+    color: #198754;
+}
+
+.dhan-countdown.warning {
+    color: #d97706;
+}
+
+.dhan-countdown.expired {
+    color: #dc2626;
+}
+
+#dhanResetBtn {
+    white-space: nowrap;
+    font-size: 12px;
+    padding: 7px 12px;
+}
