@@ -6,14 +6,29 @@ const OUTNAME = { d: "market_daily", h: "index_history", s: "stock_history" };
 document.getElementById("start").value = new Date().toLocaleDateString("en-GB");
 
 function showTab(name) {
+
     const tabs = ["Daily", "Hist", "Stock", "Commodity", "Database"];
+
+    // Prevent invalid tab names from hiding every panel.
+    if (!tabs.includes(name)) {
+        console.error("Invalid tab name:", name);
+        return;
+    }
+
     for (const n of tabs) {
+
         const panel = document.getElementById("panel" + n);
         const button = document.getElementById("tabBtn" + n);
+
+        if (!panel || !button) {
+            console.error("Missing tab elements:", n);
+            continue;
+        }
+
         panel.classList.toggle("active", n === name);
         button.classList.toggle("active", n === name);
     }
-    // Load database statistics when opening Database Monitor.
+
     if (name === "Database") {
         loadDatabaseStats();
     }
@@ -1510,3 +1525,8 @@ async function uploadCommodityDB() {
     refreshOut("d"); refreshOut("h"); refreshOut("s");
     refreshCommodityOutput();
 })();
+
+// Initialize the default tab.
+document.addEventListener("DOMContentLoaded", () => {
+    showTab("Daily");
+});
