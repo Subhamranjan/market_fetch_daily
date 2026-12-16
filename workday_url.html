@@ -34,6 +34,17 @@
 
         <span class="spacer"></span>
 
+        <!-- DHAN TOKEN COUNTDOWN -->
+        <div class="dhan-token-box">
+            <span id="dhanCountdown" class="dhan-countdown">
+                Dhan Key: Not Started
+            </span>
+
+            <button id="dhanResetBtn" onclick="startDhanCountdown()">
+                Start 24H Timer
+            </button>
+        </div>
+
         <button id="fmtBtn" onclick="toggleFormat()">
             Output: SQL ⇄ JSON
         </button>
@@ -96,484 +107,499 @@
                 Automatic loading failed. Start <code>python server.py</code>
                 and open the app through its local server, or load a CSV manually.
             </p>
+            console.log("Daily:", document.getElementById("panelDaily"));
+            console.log("Daily active:", document.getElementById("panelDaily")?.className);
+            console.log("Commodity:", document.getElementById("panelCommodity"));
+            console.log("Commodity active:", document.getElementById("panelCommodity")?.className);
+            console.log("Daily display:", getComputedStyle(document.getElementById("panelDaily")).display);
+            Daily:
+            <div id="panelDaily" class="panel">
+                debugger eval code:1:9
+                Daily active: panel debugger eval code:2:9
+                Commodity:
+                <div id="panelCommodity" class="panel">
+                    debugger eval code:3:9
+                    Commodity active: panel debugger eval code:4:9
+                    Daily display: none debugger eval code:5:9
+                    undefined
 
-            <input type="file" id="file" accept=".csv,text/csv">
-        </div>
+                    <input type="file" id="file" accept=".csv,text/csv">
+                </div>
 
-        <div id="csvwrap" class="tablewrap" style="display:none"></div>
+                <div id="csvwrap" class="tablewrap" style="display:none"></div>
 
-        <div id="dOutBox" style="display:none">
+                <div id="dOutBox" style="display:none">
 
-            <div class="outhead">
-                <h3 id="dOutTitle">SQL</h3>
+                    <div class="outhead">
+                        <h3 id="dOutTitle">SQL</h3>
 
-                <span id="dTblWrap">
-                    Table:
-                    <input id="dTbl" value="market_daily" oninput="refreshOut('d')">
-                </span>
+                        <span id="dTblWrap">
+                            Table:
+                            <input id="dTbl" value="market_daily" oninput="refreshOut('d')">
+                        </span>
 
-                <label style="display:inline;font-weight:400;margin:0">
-                    <input type="checkbox" id="dOnly" style="width:auto" onchange="refreshOut('d')">
-                    Only selected indices (<span id="dOnlyName">1</span>)
+                        <label style="display:inline;font-weight:400;margin:0">
+                            <input type="checkbox" id="dOnly" style="width:auto" onchange="refreshOut('d')">
+                            Only selected indices (<span id="dOnlyName">1</span>)
+                        </label>
+                    </div>
+
+                    <textarea id="dOut" class="outbox" readonly></textarea>
+
+                    <div class="outbtns">
+                        <button onclick="copyOut('d')">Copy</button>
+                        <button onclick="uploadDB('d')">Upload to DB</button>
+                        <button onclick="downloadOut('d')">Download</button>
+                    </div>
+
+                </div>
+            </div>
+
+
+            <!-- ================================================= -->
+            <!-- HISTORICAL INDEX DATA -->
+            <!-- ================================================= -->
+
+            <div class="panel" id="panelHist">
+
+                <h2>Historical index data</h2>
+
+                <p>
+                    <small>
+                        Requires server.py. SQL output combines selected indices into one table
+                        using a ticker column. Upload to DB keeps each index in its own table.
+                    </small>
+                </p>
+
+                <div class="row">
+
+                    <div>
+                        <label>From</label>
+                        <input id="hFrom" type="date" value="2025-10-13">
+                    </div>
+
+                    <div>
+                        <label>To</label>
+                        <input id="hTo" type="date" value="2026-10-12">
+                    </div>
+
+                    <div>
+                        <label>Daily file date</label>
+                        <input id="hDay" type="date">
+                    </div>
+
+                    <div>
+                        <label>Interval</label>
+                        <select id="hInterval">
+                            <option value="1d">Daily</option>
+                            <option value="60">60 minutes</option>
+                            <option value="25">25 minutes</option>
+                            <option value="15">15 minutes</option>
+                            <option value="5">5 minutes</option>
+                            <option value="1">1 minute</option>
+                        </select>
+                    </div>
+
+                </div>
+
+                <label>
+                    Filter indices <span id="idxCount"></span>
                 </label>
+
+                <input id="idxFilter" placeholder="bank, pharma, nifty 50..." oninput="renderIndexList()">
+
+                <button onclick="pickAll(true)">Select shown</button>
+                <button onclick="pickAll(false)">Clear shown</button>
+                <button onclick="loadIndexNames()">Load names from daily file</button>
+
+                <div id="idxList" class="idxlist"></div>
+
+                <button onclick="loadHistory()">Download history</button>
+                <button onclick="loadTodayOnly()">Today only</button>
+
+                <div id="hStatus" class="status"></div>
+
+                <div id="hProgressWrap" class="download-progress" hidden>
+                    <div class="progress-info">
+                        <span id="hProgressText">Waiting...</span>
+                        <span id="hProgressPct">0%</span>
+                    </div>
+
+                    <progress id="hProgress" value="0" max="100"></progress>
+                </div>
+
+                <div id="hTools" style="display:none">
+
+                    <label style="display:inline">
+                        Show index
+                        <select id="hViewSel" onchange="hView=this.value;renderHTable()">
+                        </select>
+                    </label>
+
+                    <button onclick="hDownloadCSV()">Save CSV</button>
+                    <button onclick="copyText(hCSV())">Copy CSV</button>
+
+                </div>
+
+                <div id="hWrap" class="tablewrap" style="display:none"></div>
+
+                <div id="hOutBox" style="display:none">
+
+                    <div class="outhead">
+                        <h3 id="hOutTitle">SQL</h3>
+
+                        <span id="hTblWrap">
+                            Table:
+                            <input id="hTbl" value="index_history" oninput="refreshOut('h')">
+                        </span>
+                    </div>
+
+                    <textarea id="hOut" class="outbox" readonly></textarea>
+
+                    <div class="outbtns">
+                        <button onclick="copyOut('h')">Copy</button>
+                        <button onclick="downloadOut('h')">Download</button>
+                        <button onclick="uploadDB('h')">Upload to DB</button>
+                        <button onclick="appendToday()">Append latest day</button>
+                    </div>
+
+                </div>
             </div>
 
-            <textarea id="dOut" class="outbox" readonly></textarea>
 
-            <div class="outbtns">
-                <button onclick="copyOut('d')">Copy</button>
-                <button onclick="uploadDB('d')">Upload to DB</button>
-                <button onclick="downloadOut('d')">Download</button>
+            <!-- ================================================= -->
+            <!-- STOCK DATA -->
+            <!-- ================================================= -->
+
+            <div class="panel" id="panelStock">
+
+                <h2>NSE / BSE stock history (Dhan API)</h2>
+
+                <p>
+                    <small>
+                        Use exchange symbols such as RELIANCE or TCS
+                        (a trailing .NS or .BO is removed automatically; the Exchange box decides NSE or BSE).
+                        SQL and JSON output include an exchange column (NSE or BSE) so NSE and BSE rows stay separate.
+                        Requires server.py with dhan_loader.py and your Dhan credentials.
+                        Daily history is up to the previous trading day; use "Today only" for today's candle
+                        (built from 1-minute data).
+                    </small>
+                </p>
+
+                <label>Stock symbols</label>
+                <input id="sTickers" value="RELIANCE,TCS" placeholder="RELIANCE,TCS,INFY">
+
+                <div class="row">
+
+                    <div>
+                        <label>From</label>
+                        <input id="sFrom" type="date" value="2025-10-13">
+                    </div>
+
+                    <div>
+                        <label>To (inclusive)</label>
+                        <input id="sTo" type="date" value="2026-10-12">
+                    </div>
+
+                    <div>
+                        <label>Interval</label>
+                        <select id="sInterval">
+                            <option value="1d">Daily</option>
+                            <option value="60">60 minutes</option>
+                            <option value="25">25 minutes</option>
+                            <option value="15">15 minutes</option>
+                            <option value="5">5 minutes</option>
+                            <option value="1">1 minute</option>
+                        </select>
+                    </div>
+
+                    <div>
+                        <label>Exchange</label>
+                        <select id="sExchange">
+                            <option value="NSE">NSE</option>
+                            <option value="BSE">BSE</option>
+                        </select>
+                    </div>
+
+                </div>
+
+                <button onclick="loadStockHistory()">Download stock history</button>
+                <button onclick="loadStockTodayOnly()">Today only (Selected Interval)</button>
+
+                <div id="sStatus" class="status"></div>
+
+                <div id="sProgressWrap" class="download-progress" hidden>
+                    <div class="progress-info">
+                        <span id="sProgressText">Waiting...</span>
+                        <span id="sProgressPct">0%</span>
+                    </div>
+
+                    <progress id="sProgress" value="0" max="100"></progress>
+                </div>
+
+                <div id="sTools" style="display:none">
+
+                    <label style="display:inline">
+                        Show ticker
+                        <select id="sViewSel" onchange="sView=this.value;renderSTable()">
+                        </select>
+                    </label>
+
+                    <button onclick="sDownloadCSV()">Save CSV</button>
+                    <button onclick="copyText(sCSV())">Copy CSV</button>
+
+                </div>
+
+                <div id="sWrap" class="tablewrap" style="display:none"></div>
+
+                <div id="sOutBox" style="display:none">
+
+                    <div class="outhead">
+                        <h3 id="sOutTitle">SQL</h3>
+
+                        <span id="sTblWrap">
+                            Table:
+                            <input id="sTbl" value="stock_history" oninput="refreshOut('s')">
+                        </span>
+                    </div>
+
+                    <textarea id="sOut" class="outbox" readonly></textarea>
+
+                    <div class="outbtns">
+                        <button onclick="copyOut('s')">Copy</button>
+                        <button onclick="downloadOut('s')">Download</button>
+                        <button onclick="uploadDB('s')">Upload to DB</button>
+                    </div>
+
+                </div>
             </div>
 
-        </div>
-    </div>
 
+            <!-- ================================================= -->
+            <!-- MCX COMMODITY FUTURES -->
+            <!-- ================================================= -->
 
-    <!-- ================================================= -->
-    <!-- HISTORICAL INDEX DATA -->
-    <!-- ================================================= -->
+            <div class="panel" id="panelCommodity">
 
-    <div class="panel" id="panelHist">
+                <h2>MCX Commodity Futures (Dhan API)</h2>
 
-        <h2>Historical index data</h2>
+                <p>
+                    <small>
+                        Select an active MCX futures contract from Dhan's instrument master.
+                        Intraday history is available only for active contracts; expired-contract
+                        intraday candles are not provided by Dhan. Daily data uses the selected
+                        contract's security ID.
+                    </small>
+                </p>
 
-        <p>
-            <small>
-                Requires server.py. SQL output combines selected indices into one table
-                using a ticker column. Upload to DB keeps each index in its own table.
-            </small>
-        </p>
+                <div class="row">
+                    <div>
+                        <label>Search commodity / contract</label>
+                        <input id="cSearch" placeholder="Gold, Silver, Crude Oil, Natural Gas..."
+                            onkeydown="if(event.key==='Enter') loadCommodityContracts()">
+                    </div>
+                    <div>
+                        <label>&nbsp;</label>
+                        <button onclick="loadCommodityContracts()">Load MCX contracts</button>
+                    </div>
+                </div>
 
-        <div class="row">
-
-            <div>
-                <label>From</label>
-                <input id="hFrom" type="date" value="2025-10-13">
-            </div>
-
-            <div>
-                <label>To</label>
-                <input id="hTo" type="date" value="2026-10-12">
-            </div>
-
-            <div>
-                <label>Daily file date</label>
-                <input id="hDay" type="date">
-            </div>
-
-            <div>
-                <label>Interval</label>
-                <select id="hInterval">
-                    <option value="1d">Daily</option>
-                    <option value="60">60 minutes</option>
-                    <option value="25">25 minutes</option>
-                    <option value="15">15 minutes</option>
-                    <option value="5">5 minutes</option>
-                    <option value="1">1 minute</option>
+                <label>Active MCX futures contract</label>
+                <select id="cContract" onchange="COMMODITY_SELECTED=selectedCommodity()">
+                    <option value="">Load contracts first</option>
                 </select>
+
+                <div class="row">
+                    <div>
+                        <label>From</label>
+                        <input id="cFrom" type="date">
+                    </div>
+                    <div>
+                        <label>To (inclusive)</label>
+                        <input id="cTo" type="date">
+                    </div>
+                    <div>
+                        <label>Interval</label>
+                        <select id="cInterval">
+                            <option value="1d">Daily</option>
+                            <option value="60">60 minutes</option>
+                            <option value="25">25 minutes</option>
+                            <option value="15">15 minutes</option>
+                            <option value="5">5 minutes</option>
+                            <option value="1">1 minute</option>
+                        </select>
+                    </div>
+                </div>
+
+                <button onclick="downloadCommodity(false)">Download commodity history</button>
+                <button onclick="downloadCommodity(true)">Today only</button>
+
+                <div id="cStatus" class="status"></div>
+                <div id="cWrap" class="tablewrap" style="display:none"></div>
+
+                <div id="cOutBox" style="display:none">
+                    <div class="outhead">
+                        <h3 id="cOutTitle">SQL</h3>
+                        <span id="cTblWrap">
+                            Table:
+                            <input id="cTbl" value="market_commodity" oninput="refreshCommodityOutput()">
+                        </span>
+                    </div>
+                    <textarea id="cOut" class="outbox" readonly></textarea>
+                    <div class="outbtns">
+                        <button onclick="copyText(document.getElementById('cOut').value)">Copy</button>
+                        <button
+                            onclick="downloadBlob(document.getElementById('cOut').value, 'commodity_data.' + (outFormat==='sql'?'sql':'json'), outFormat==='sql'?'text/plain;charset=utf-8':'application/json')">Download
+                            SQL / JSON</button>
+                        <button onclick="downloadCommodityCSV()">Save CSV</button>
+                        <button onclick="uploadCommodityDB()">Upload to DB</button>
+                    </div>
+                </div>
             </div>
 
-        </div>
 
-        <label>
-            Filter indices <span id="idxCount"></span>
-        </label>
+            <!-- ================================================= -->
+            <!-- DATABASE MONITOR -->
+            <!-- ================================================= -->
 
-        <input id="idxFilter" placeholder="bank, pharma, nifty 50..." oninput="renderIndexList()">
+            <div class="panel" id="panelDatabase">
 
-        <button onclick="pickAll(true)">Select shown</button>
-        <button onclick="pickAll(false)">Clear shown</button>
-        <button onclick="loadIndexNames()">Load names from daily file</button>
+                <h2>Database Monitor</h2>
 
-        <div id="idxList" class="idxlist"></div>
+                <!-- DATABASE SUMMARY -->
 
-        <button onclick="loadHistory()">Download history</button>
-        <button onclick="loadTodayOnly()">Today only</button>
+                <div class="db-summary">
 
-        <div id="hStatus" class="status"></div>
+                    <div class="db-card">
+                        <h3>Database</h3>
+                        <p id="db-name">Loading...</p>
+                    </div>
 
-        <div id="hProgressWrap" class="download-progress" hidden>
-            <div class="progress-info">
-                <span id="hProgressText">Waiting...</span>
-                <span id="hProgressPct">0%</span>
+                    <div class="db-card">
+                        <h3>Total Tables</h3>
+                        <p id="db-tables">Loading...</p>
+                    </div>
+
+                    <div class="db-card">
+                        <h3>Database Size</h3>
+                        <p id="db-size">Loading...</p>
+                    </div>
+
+                </div>
+
+                <button onclick="loadDatabaseStats()">Refresh Statistics</button>
+
+                <div id="db-status" class="status"></div>
+
+
+                <!-- HISTORICAL DATA INVENTORY -->
+
+                <h2 class="db-section-title">Historical Data Inventory</h2>
+
+
+                <!-- INDEX INVENTORY -->
+
+                <h3 class="db-subtitle">Index Inventory</h3>
+
+                <div class="db-inventory-table-wrapper">
+
+                    <table class="db-inventory-table">
+
+                        <thead>
+                            <tr>
+                                <th>Exchange ID</th>
+                                <th>Instrument</th>
+                                <th>Daily</th>
+                                <th>60m</th>
+                                <th>25m</th>
+                                <th>15m</th>
+                                <th>5m</th>
+                                <th>1m</th>
+                            </tr>
+                        </thead>
+
+                        <tbody id="db-index-inventory">
+                            <tr>
+                                <td colspan="8">Loading index inventory...</td>
+                            </tr>
+                        </tbody>
+
+                    </table>
+
+                </div>
+
+
+                <!-- STOCK INVENTORY -->
+
+                <h3 class="db-subtitle">Stock Inventory</h3>
+
+                <div class="db-inventory-table-wrapper">
+
+                    <table class="db-inventory-table">
+
+                        <thead>
+                            <tr>
+                                <th>Exchange ID</th>
+                                <th>Instrument</th>
+                                <th>Daily</th>
+                                <th>60m</th>
+                                <th>25m</th>
+                                <th>15m</th>
+                                <th>5m</th>
+                                <th>1m</th>
+                            </tr>
+                        </thead>
+
+                        <tbody id="db-stock-inventory">
+                            <tr>
+                                <td colspan="8">Loading stock inventory...</td>
+                            </tr>
+                        </tbody>
+
+                    </table>
+
+                </div>
+
+
+                <!-- DATABASE STORAGE MONITOR -->
+
+                <h2 class="db-section-title">Database Storage Monitor</h2>
+
+                <p>
+                    <small>
+                        Only tables and partitions containing more than zero rows are displayed.
+                    </small>
+                </p>
+
+                <div class="tablewrap">
+
+                    <table>
+
+                        <thead>
+                            <tr>
+                                <th>Table</th>
+                                <th>Estimated Rows</th>
+                                <th>Data Size</th>
+                                <th>Index Size</th>
+                                <th>Total Size</th>
+                            </tr>
+                        </thead>
+
+                        <tbody id="db-table-body">
+                            <tr>
+                                <td colspan="5">Loading storage statistics...</td>
+                            </tr>
+                        </tbody>
+
+                    </table>
+
+                </div>
+
             </div>
 
-            <progress id="hProgress" value="0" max="100"></progress>
-        </div>
 
-        <div id="hTools" style="display:none">
-
-            <label style="display:inline">
-                Show index
-                <select id="hViewSel" onchange="hView=this.value;renderHTable()">
-                </select>
-            </label>
-
-            <button onclick="hDownloadCSV()">Save CSV</button>
-            <button onclick="copyText(hCSV())">Copy CSV</button>
-
-        </div>
-
-        <div id="hWrap" class="tablewrap" style="display:none"></div>
-
-        <div id="hOutBox" style="display:none">
-
-            <div class="outhead">
-                <h3 id="hOutTitle">SQL</h3>
-
-                <span id="hTblWrap">
-                    Table:
-                    <input id="hTbl" value="index_history" oninput="refreshOut('h')">
-                </span>
-            </div>
-
-            <textarea id="hOut" class="outbox" readonly></textarea>
-
-            <div class="outbtns">
-                <button onclick="copyOut('h')">Copy</button>
-                <button onclick="downloadOut('h')">Download</button>
-                <button onclick="uploadDB('h')">Upload to DB</button>
-                <button onclick="appendToday()">Append latest day</button>
-            </div>
-
-        </div>
-    </div>
-
-
-    <!-- ================================================= -->
-    <!-- STOCK DATA -->
-    <!-- ================================================= -->
-
-    <div class="panel" id="panelStock">
-
-        <h2>NSE / BSE stock history (Dhan API)</h2>
-
-        <p>
-            <small>
-                Use exchange symbols such as RELIANCE or TCS
-                (a trailing .NS or .BO is removed automatically; the Exchange box decides NSE or BSE).
-                SQL and JSON output include an exchange column (NSE or BSE) so NSE and BSE rows stay separate.
-                Requires server.py with dhan_loader.py and your Dhan credentials.
-                Daily history is up to the previous trading day; use "Today only" for today's candle
-                (built from 1-minute data).
-            </small>
-        </p>
-
-        <label>Stock symbols</label>
-        <input id="sTickers" value="RELIANCE,TCS" placeholder="RELIANCE,TCS,INFY">
-
-        <div class="row">
-
-            <div>
-                <label>From</label>
-                <input id="sFrom" type="date" value="2025-10-13">
-            </div>
-
-            <div>
-                <label>To (inclusive)</label>
-                <input id="sTo" type="date" value="2026-10-12">
-            </div>
-
-            <div>
-                <label>Interval</label>
-                <select id="sInterval">
-                    <option value="1d">Daily</option>
-                    <option value="60">60 minutes</option>
-                    <option value="25">25 minutes</option>
-                    <option value="15">15 minutes</option>
-                    <option value="5">5 minutes</option>
-                    <option value="1">1 minute</option>
-                </select>
-            </div>
-
-            <div>
-                <label>Exchange</label>
-                <select id="sExchange">
-                    <option value="NSE">NSE</option>
-                    <option value="BSE">BSE</option>
-                </select>
-            </div>
-
-        </div>
-
-        <button onclick="loadStockHistory()">Download stock history</button>
-        <button onclick="loadStockTodayOnly()">Today only (Selected Interval)</button>
-
-        <div id="sStatus" class="status"></div>
-
-        <div id="sProgressWrap" class="download-progress" hidden>
-            <div class="progress-info">
-                <span id="sProgressText">Waiting...</span>
-                <span id="sProgressPct">0%</span>
-            </div>
-
-            <progress id="sProgress" value="0" max="100"></progress>
-        </div>
-
-        <div id="sTools" style="display:none">
-
-            <label style="display:inline">
-                Show ticker
-                <select id="sViewSel" onchange="sView=this.value;renderSTable()">
-                </select>
-            </label>
-
-            <button onclick="sDownloadCSV()">Save CSV</button>
-            <button onclick="copyText(sCSV())">Copy CSV</button>
-
-        </div>
-
-        <div id="sWrap" class="tablewrap" style="display:none"></div>
-
-        <div id="sOutBox" style="display:none">
-
-            <div class="outhead">
-                <h3 id="sOutTitle">SQL</h3>
-
-                <span id="sTblWrap">
-                    Table:
-                    <input id="sTbl" value="stock_history" oninput="refreshOut('s')">
-                </span>
-            </div>
-
-            <textarea id="sOut" class="outbox" readonly></textarea>
-
-            <div class="outbtns">
-                <button onclick="copyOut('s')">Copy</button>
-                <button onclick="downloadOut('s')">Download</button>
-                <button onclick="uploadDB('s')">Upload to DB</button>
-            </div>
-
-        </div>
-    </div>
-
-
-    <!-- ================================================= -->
-    <!-- MCX COMMODITY FUTURES -->
-    <!-- ================================================= -->
-
-    <div class="panel" id="panelCommodity">
-
-        <h2>MCX Commodity Futures (Dhan API)</h2>
-
-        <p>
-            <small>
-                Select an active MCX futures contract from Dhan's instrument master.
-                Intraday history is available only for active contracts; expired-contract
-                intraday candles are not provided by Dhan. Daily data uses the selected
-                contract's security ID.
-            </small>
-        </p>
-
-        <div class="row">
-            <div>
-                <label>Search commodity / contract</label>
-                <input id="cSearch" placeholder="Gold, Silver, Crude Oil, Natural Gas..."
-                    onkeydown="if(event.key==='Enter') loadCommodityContracts()">
-            </div>
-            <div>
-                <label>&nbsp;</label>
-                <button onclick="loadCommodityContracts()">Load MCX contracts</button>
-            </div>
-        </div>
-
-        <label>Active MCX futures contract</label>
-        <select id="cContract" onchange="COMMODITY_SELECTED=selectedCommodity()">
-            <option value="">Load contracts first</option>
-        </select>
-
-        <div class="row">
-            <div>
-                <label>From</label>
-                <input id="cFrom" type="date">
-            </div>
-            <div>
-                <label>To (inclusive)</label>
-                <input id="cTo" type="date">
-            </div>
-            <div>
-                <label>Interval</label>
-                <select id="cInterval">
-                    <option value="1d">Daily</option>
-                    <option value="60">60 minutes</option>
-                    <option value="25">25 minutes</option>
-                    <option value="15">15 minutes</option>
-                    <option value="5">5 minutes</option>
-                    <option value="1">1 minute</option>
-                </select>
-            </div>
-        </div>
-
-        <button onclick="downloadCommodity(false)">Download commodity history</button>
-        <button onclick="downloadCommodity(true)">Today only</button>
-
-        <div id="cStatus" class="status"></div>
-        <div id="cWrap" class="tablewrap" style="display:none"></div>
-
-        <div id="cOutBox" style="display:none">
-            <div class="outhead">
-                <h3 id="cOutTitle">SQL</h3>
-                <span id="cTblWrap">
-                    Table:
-                    <input id="cTbl" value="market_commodity" oninput="refreshCommodityOutput()">
-                </span>
-            </div>
-            <textarea id="cOut" class="outbox" readonly></textarea>
-            <div class="outbtns">
-                <button onclick="copyText(document.getElementById('cOut').value)">Copy</button>
-                <button
-                    onclick="downloadBlob(document.getElementById('cOut').value, 'commodity_data.' + (outFormat==='sql'?'sql':'json'), outFormat==='sql'?'text/plain;charset=utf-8':'application/json')">Download
-                    SQL / JSON</button>
-                <button onclick="downloadCommodityCSV()">Save CSV</button>
-                <button onclick="uploadCommodityDB()">Upload to DB</button>
-            </div>
-        </div>
-    </div>
-
-
-    <!-- ================================================= -->
-    <!-- DATABASE MONITOR -->
-    <!-- ================================================= -->
-
-    <div class="panel" id="panelDatabase">
-
-        <h2>Database Monitor</h2>
-
-        <!-- DATABASE SUMMARY -->
-
-        <div class="db-summary">
-
-            <div class="db-card">
-                <h3>Database</h3>
-                <p id="db-name">Loading...</p>
-            </div>
-
-            <div class="db-card">
-                <h3>Total Tables</h3>
-                <p id="db-tables">Loading...</p>
-            </div>
-
-            <div class="db-card">
-                <h3>Database Size</h3>
-                <p id="db-size">Loading...</p>
-            </div>
-
-        </div>
-
-        <button onclick="loadDatabaseStats()">Refresh Statistics</button>
-
-        <div id="db-status" class="status"></div>
-
-
-        <!-- HISTORICAL DATA INVENTORY -->
-
-        <h2 class="db-section-title">Historical Data Inventory</h2>
-
-
-        <!-- INDEX INVENTORY -->
-
-        <h3 class="db-subtitle">Index Inventory</h3>
-
-        <div class="db-inventory-table-wrapper">
-
-            <table class="db-inventory-table">
-
-                <thead>
-                    <tr>
-                        <th>Exchange ID</th>
-                        <th>Instrument</th>
-                        <th>Daily</th>
-                        <th>60m</th>
-                        <th>25m</th>
-                        <th>15m</th>
-                        <th>5m</th>
-                        <th>1m</th>
-                    </tr>
-                </thead>
-
-                <tbody id="db-index-inventory">
-                    <tr>
-                        <td colspan="8">Loading index inventory...</td>
-                    </tr>
-                </tbody>
-
-            </table>
-
-        </div>
-
-
-        <!-- STOCK INVENTORY -->
-
-        <h3 class="db-subtitle">Stock Inventory</h3>
-
-        <div class="db-inventory-table-wrapper">
-
-            <table class="db-inventory-table">
-
-                <thead>
-                    <tr>
-                        <th>Exchange ID</th>
-                        <th>Instrument</th>
-                        <th>Daily</th>
-                        <th>60m</th>
-                        <th>25m</th>
-                        <th>15m</th>
-                        <th>5m</th>
-                        <th>1m</th>
-                    </tr>
-                </thead>
-
-                <tbody id="db-stock-inventory">
-                    <tr>
-                        <td colspan="8">Loading stock inventory...</td>
-                    </tr>
-                </tbody>
-
-            </table>
-
-        </div>
-
-
-        <!-- DATABASE STORAGE MONITOR -->
-
-        <h2 class="db-section-title">Database Storage Monitor</h2>
-
-        <p>
-            <small>
-                Only tables and partitions containing more than zero rows are displayed.
-            </small>
-        </p>
-
-        <div class="tablewrap">
-
-            <table>
-
-                <thead>
-                    <tr>
-                        <th>Table</th>
-                        <th>Estimated Rows</th>
-                        <th>Data Size</th>
-                        <th>Index Size</th>
-                        <th>Total Size</th>
-                    </tr>
-                </thead>
-
-                <tbody id="db-table-body">
-                    <tr>
-                        <td colspan="5">Loading storage statistics...</td>
-                    </tr>
-                </tbody>
-
-            </table>
-
-        </div>
-
-    </div>
-
-
-    <!-- JAVASCRIPT -->
-    <script src="workday_url.js"></script>
+            <!-- JAVASCRIPT -->
+            <script src="workday_url.js"></script>
 
 </body>
 
