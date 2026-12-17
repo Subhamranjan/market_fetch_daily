@@ -1,0 +1,467 @@
+#!/usr/bin/env python3
+"""
+Interactive Dhan candle downloader + PostgreSQL uploader.
+
+Place this file in the same directory as:
+    dhan_loader.py
+    server.py
+    .env
+
+.env must contain:
+    DHAN_CLIENT_ID=...
+    DHAN_ACCESS_TOKEN=...
+    PGHOST=...
+    PGPORT=5432
+    PGDATABASE=quant_trading
+    PGUSER=...
+    PGPASSWORD=...
+
+Run:
+    python candle_transfer.py
+"""
+
+import csv
+import re
+import sys
+from datetime import datetime
+from pathlib import Path
+
+import pandas as pd
+
+import dhan_loader as dhan
+import server as db_server
+
+
+BASE_DIR = Path(__file__).resolve().parent
+DOWNLOAD_DIR = BASE_DIR / "downloads"
+
+TIMEFRAMES = {
+    "1": ("1m", "1"),
+    "2": ("5m", "5"),
+    "3": ("15m", "15"),
+    "4": ("25m", "25"),
+    "5": ("60m", "60"),
+    "6": ("Daily", "1d"),
+}
+
+INTRADAY_CHOICES = {
+    "1": ("1 minute", "1"),
+    "2": ("5 minutes", "5"),
+    "3": ("15 minutes", "15"),
+    "4": ("25 minutes", "25"),
+    "5": ("60 minutes", "60"),
+}
+
+
+def ask(prompt, default=None):
+    suffix = f" [{default}]" if default is not None else ""
+    value = input(f"{prompt}{suffix}: ").strip()
+    return value if value else (str(default) if default is not None else "")
+
+
+def ask_date(label):
+    while True:
+        value = ask(label, "2020-01-01" if label.lower().startswith("from") else None)
+        try:
+            datetime.strptime(value, "%Y-%m-%d")
+            return value
+        except ValueError:
+            print("Enter date in YYYY-MM-DD format.")
+
+
+def safe_filename(value):
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", str(value)).strip("_")
+
+
+def choose_timeframe(allow_daily=True):
+    print("\nSelect candle timeframe:")
+    for key, (label, _) in TIMEFRAMES.items():
+        if allow_daily or key != "6":
+            print(f"  {key}. {label}")
+    allowed = set(TIMEFRAMES) if allow_daily else set(TIMEFRAMES) - {"6"}
+    while True:
+        choice = input("Choice: ").strip()
+        if choice in allowed:
+            return TIMEFRAMES[choice]
+        print("Invalid timeframe choice.")
+
+
+def get_master_frame(exchange=None):
+    """Load the same Dhan instrument-master CSV used by dhan_loader."""
+    # load_master() refreshes/downloads the master if necessary.
+    if exchange in ("NSE", "BSE"):
+        dhan.load_master(exchange)
+    else:
+        dhan.load_master("NSE")
+    path = Path(dhan.MASTER_CACHE)
+    if not path.exists():
+        raise RuntimeError(f"Dhan instrument master not found: {path}")
+    return pd.read_csv(path, low_memory=False)
+
+
+def stock_options(exchange):
+    df = get_master_frame(exchange)
+    required = {"SEM_EXM_EXCH_ID", "SEM_INSTRUMENT_NAME",
+                "SEM_TRADING_SYMBOL", "SEM_SMST_SECURITY_ID"}
+    missing = required - set(df.columns)
+    if missing:
+        raise RuntimeError("Dhan master missing columns: " + ", ".join(sorted(missing)))
+
+    rows = df[
+        (df["SEM_EXM_EXCH_ID"].astype(str).str.upper() == exchange)
+        & (df["SEM_INSTRUMENT_NAME"].astype(str).str.upper() == "EQUITY")
+    ].copy()
+
+    if exchange == "NSE" and "SEM_SERIES" in rows.columns:
+        rows = rows[rows["SEM_SERIES"].astype(str).str.upper() == "EQ"]
+
+    rows["symbol"] = rows["SEM_TRADING_SYMBOL"].astype(str).str.strip().str.upper()
+    name_col = "SEM_CUSTOM_SYMBOL" if "SEM_CUSTOM_SYMBOL" in rows.columns else None
+    if name_col:
+        rows["name"] = rows[name_col].fillna("").astype(str).str.strip()
+    else:
+        rows["name"] = ""
+    rows.loc[rows["name"].eq("") | rows["name"].str.lower().eq("nan"), "name"] = rows["symbol"]
+    rows = rows[rows["symbol"].ne("") & ~rows["symbol"].str.lower().eq("nan")]
+    return rows.drop_duplicates("symbol").sort_values(["name", "symbol"])
+
+
+def choose_stock(exchange):
+    print(f"\nLoading {exchange} stock names from Dhan instrument master...")
+    rows = stock_options(exchange)
+    if rows.empty:
+        raise RuntimeError(f"No equity instruments found for {exchange}.")
+
+    while True:
+        query = input(
+            "\nSearch by stock name or ticker (e.g. Reliance, TCS, HDFC): "
+        ).strip()
+        if not query:
+            print("Enter a search term.")
+            continue
+
+        matches = rows[
+            rows["name"].str.contains(query, case=False, na=False, regex=False)
+            | rows["symbol"].str.contains(query, case=False, na=False, regex=False)
+        ].head(30)
+
+        if matches.empty:
+            print("No matching stock. Try another name or ticker.")
+            continue
+
+        print("\nMatching stocks:")
+        for i, row in enumerate(matches.itertuples(), 1):
+            print(f"  {i:2}. {row.name} ({row.symbol})")
+
+        selected = ask("Select number, or press Enter to search again")
+        if not selected:
+            continue
+        if selected.isdigit() and 1 <= int(selected) <= len(matches):
+            row = matches.iloc[int(selected) - 1]
+            return {
+                "ticker": row["symbol"],
+                "name": row["name"],
+                "provider_symbol": str(row["SEM_SMST_SECURITY_ID"]).split(".")[0],
+            }
+        print("Invalid selection.")
+
+
+def index_options():
+    df = get_master_frame()
+    required = {"SEM_SEGMENT", "SEM_SMST_SECURITY_ID"}
+    missing = required - set(df.columns)
+    if missing:
+        raise RuntimeError("Dhan master missing columns: " + ", ".join(sorted(missing)))
+
+    rows = df[df["SEM_SEGMENT"].astype(str).str.upper() == "I"].copy()
+    name_columns = [
+        col for col in ("SEM_CUSTOM_SYMBOL", "SEM_TRADING_SYMBOL", "SM_SYMBOL_NAME")
+        if col in rows.columns
+    ]
+    if not name_columns:
+        raise RuntimeError("No index-name column found in Dhan instrument master.")
+
+    rows["index_name"] = ""
+    for col in name_columns:
+        values = rows[col].fillna("").astype(str).str.strip()
+        rows.loc[rows["index_name"].eq(""), "index_name"] = values
+
+    rows["security_id"] = rows["SEM_SMST_SECURITY_ID"].astype(str).str.split(".").str[0]
+    rows = rows[
+        rows["index_name"].ne("")
+        & ~rows["index_name"].str.lower().eq("nan")
+        & rows["security_id"].ne("")
+    ]
+    return rows.drop_duplicates("security_id").sort_values("index_name")
+
+
+def choose_index():
+    print("\nLoading available index names from Dhan instrument master...")
+    rows = index_options()
+    if rows.empty:
+        raise RuntimeError("No index instruments found in Dhan's instrument master.")
+
+    while True:
+        query = input("\nSearch index name (e.g. Nifty, Bank Nifty, Sensex): ").strip()
+        if not query:
+            print("Enter an index name.")
+            continue
+        matches = rows[
+            rows["index_name"].str.contains(query, case=False, na=False, regex=False)
+        ].head(30)
+
+        if matches.empty:
+            print("No matching index. Try another search.")
+            continue
+
+        print("\nMatching indices:")
+        for i, row in enumerate(matches.itertuples(), 1):
+            print(f"  {i:2}. {row.index_name}")
+
+        selected = ask("Select number, or press Enter to search again")
+        if not selected:
+            continue
+        if selected.isdigit() and 1 <= int(selected) <= len(matches):
+            row = matches.iloc[int(selected) - 1]
+            return {
+                "ticker": row["index_name"],
+                "name": row["index_name"],
+                "provider_symbol": row["security_id"],
+            }
+        print("Invalid selection.")
+
+
+def choose_commodity():
+    print("\nLoading active MCX futures contracts from Dhan...")
+    contracts = dhan.load_commodity_contracts()
+    if not contracts:
+        raise RuntimeError("No active MCX FUTCOM contracts found.")
+
+    while True:
+        query = input("Search commodity/contract (e.g. GOLD, SILVER, CRUDEOIL): ").strip()
+        if not query:
+            print("Enter a search term.")
+            continue
+        matches = [
+            c for c in contracts
+            if query.upper() in c["symbol"].upper()
+            or query.upper() in c["name"].upper()
+        ][:30]
+
+        if not matches:
+            print("No matching contract. Try another search.")
+            continue
+
+        print("\nMatching active contracts:")
+        for i, c in enumerate(matches, 1):
+            print(f"  {i:2}. {c['name']} | {c['symbol']} | expiry {c['expiry']}")
+
+        selected = ask("Select number, or press Enter to search again")
+        if not selected:
+            continue
+        if selected.isdigit() and 1 <= int(selected) <= len(matches):
+            c = matches[int(selected) - 1]
+            return {
+                "ticker": c["symbol"],
+                "name": c["name"],
+                "provider_symbol": c["security_id"],
+                "expiry": c["expiry"],
+            }
+        print("Invalid selection.")
+
+
+def make_candle_frame(df, interval, include_oi=False):
+    if df is None or df.empty:
+        raise RuntimeError("Dhan returned no candles for the selected instrument/date range.")
+
+    if interval == "1d":
+        if "date" in df.columns:
+            dates = df["date"].astype(str)
+        else:
+            dates = pd.to_datetime(df["ts"]).dt.strftime("%Y-%m-%d")
+    else:
+        dates = pd.to_datetime(df["ts"]).dt.strftime("%Y-%m-%d %H:%M:%S")
+
+    output = pd.DataFrame({
+        "Date": dates,
+        "Open": pd.to_numeric(df["open"], errors="coerce"),
+        "High": pd.to_numeric(df["high"], errors="coerce"),
+        "Low": pd.to_numeric(df["low"], errors="coerce"),
+        "Close": pd.to_numeric(df["close"], errors="coerce"),
+        "Volume": pd.to_numeric(df["volume"], errors="coerce").fillna(0).astype("int64"),
+    })
+
+    if include_oi and "open_interest" in df.columns:
+        output["Open Interest"] = (
+            pd.to_numeric(df["open_interest"], errors="coerce")
+            .fillna(0).astype("int64")
+        )
+
+    output = output.dropna(subset=["Open", "High", "Low", "Close"])
+    return output.reset_index(drop=True)
+
+
+def download_frame(kind, instrument, exchange, interval, start, end):
+    if kind == "stock":
+        if interval == "1d":
+            df = dhan.fetch_daily(instrument["ticker"], start, end, exchange)
+        else:
+            df = dhan.fetch_intraday(
+                instrument["ticker"], interval, start, end, exchange
+            )
+        return make_candle_frame(df, interval), {
+            "kind": "stock",
+            "ticker": instrument["ticker"],
+            "exchange": exchange,
+            "timeframe": "1d" if interval == "1d" else f"{interval}m",
+            "provider_symbol": instrument["provider_symbol"],
+            "instrument_name": instrument["name"],
+        }
+
+    if kind == "index":
+        if interval == "1d":
+            raise RuntimeError(
+                "The current dhan_loader.py provides Dhan index intraday history, "
+                "but no daily index-history fetch function. Choose 1m–60m."
+            )
+        df = dhan.fetch_index_intraday(
+            instrument["ticker"], interval, start, end
+        )
+        return make_candle_frame(df, interval), {
+            "kind": "index",
+            "ticker": instrument["ticker"],
+            "exchange": "NSE",
+            "timeframe": f"{interval}m",
+            "provider_symbol": instrument["provider_symbol"],
+            "instrument_name": instrument["name"],
+        }
+
+    if kind == "commodity":
+        df = dhan.fetch_commodity(
+            instrument["ticker"],
+            instrument["provider_symbol"],
+            start,
+            end,
+            interval,
+        )
+        return make_candle_frame(df, interval, include_oi=True), {
+            "kind": "commodity",
+            "ticker": instrument["ticker"],
+            "exchange": "MCX",
+            "timeframe": "1d" if interval == "1d" else f"{interval}m",
+            "provider_symbol": instrument["provider_symbol"],
+            "instrument_name": instrument["name"],
+        }
+
+    raise ValueError("Unknown instrument type.")
+
+
+def save_csv(frame, exchange, ticker, timeframe, start, end):
+    DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    filename = "_".join(map(safe_filename, [
+        exchange, ticker, timeframe, start, end
+    ])) + ".csv"
+    path = DOWNLOAD_DIR / filename
+    frame.to_csv(path, index=False, quoting=csv.QUOTE_MINIMAL)
+    return path
+
+
+def frame_to_upload_job(frame, job_info):
+    columns = list(frame.columns)
+    rows = frame.where(pd.notna(frame), None).values.tolist()
+    job = dict(job_info)
+    job["columns"] = columns
+    job["rows"] = rows
+    return job
+
+
+def main():
+    print("=" * 64)
+    print("              DHAN CANDLE DOWNLOADER + POSTGRESQL")
+    print("=" * 64)
+    print("Select instrument:")
+    print("  1. NSE Stock")
+    print("  2. BSE Stock")
+    print("  3. NSE Index")
+    print("  4. MCX Commodity Futures")
+
+    choice = input("\nEnter choice: ").strip()
+
+    if choice in ("1", "2"):
+        exchange = "NSE" if choice == "1" else "BSE"
+        instrument = choose_stock(exchange)
+        kind = "stock"
+        allow_daily = True
+    elif choice == "3":
+        exchange = "NSE"
+        instrument = choose_index()
+        kind = "index"
+        allow_daily = False
+    elif choice == "4":
+        exchange = "MCX"
+        instrument = choose_commodity()
+        kind = "commodity"
+        allow_daily = True
+    else:
+        print("Invalid choice.")
+        return
+
+    print(f"\nSelected: {instrument['name']} ({instrument['ticker']})")
+    if kind == "commodity":
+        print(f"Expiry: {instrument.get('expiry', 'N/A')}")
+
+    if kind == "index":
+        print("\nIndex intraday history is supported by the current Dhan loader.")
+        label, interval = choose_timeframe(allow_daily=False)
+    else:
+        label, interval = choose_timeframe(allow_daily=allow_daily)
+
+    start = ask_date("From date (YYYY-MM-DD)")
+    end = ask_date("To date (YYYY-MM-DD)")
+    if end < start:
+        print("End date must be on or after start date.")
+        return
+
+    print(f"\nDownloading {instrument['ticker']} ({label}) from Dhan...")
+    frame, job_info = download_frame(
+        kind, instrument, exchange, interval, start, end
+    )
+
+    csv_path = save_csv(
+        frame, exchange, instrument["ticker"], job_info["timeframe"], start, end
+    )
+
+    print("\nDownload completed.")
+    print(f"Instrument : {instrument['name']} ({instrument['ticker']})")
+    print(f"Exchange   : {exchange}")
+    print(f"Timeframe  : {label}")
+    print(f"Date range : {start} to {end}")
+    print(f"Candles    : {len(frame):,}")
+    print(f"CSV saved  : {csv_path}")
+
+    print("\nFirst 5 candles:")
+    print(frame.head().to_string(index=False))
+    print("\nLast 5 candles:")
+    print(frame.tail().to_string(index=False))
+
+    confirm = input("\nUpload these candles to PostgreSQL? [y/N]: ").strip().lower()
+    if confirm not in ("y", "yes"):
+        print(f"\nUpload skipped. CSV is saved at: {csv_path}")
+        return
+
+    print("\nUploading to PostgreSQL...")
+    job = frame_to_upload_job(frame, job_info)
+    result = db_server.upload_jobs([job])
+    print("\n" + result)
+    print(f"Local CSV retained: {csv_path}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nCancelled by user.")
+        sys.exit(130)
+    except Exception as exc:
+        print(f"\nERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
