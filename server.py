@@ -1657,10 +1657,15 @@ if __name__ == "__main__":
 
     print("Open http://localhost:8000/workday_url.html")
 
-server = ThreadingHTTPServer(("0.0.0.0", 8000), H)
-server.daemon_threads = True
-server.request_queue_size = 32
+    server = ThreadingHTTPServer(("0.0.0.0", 8000), H)
+    server.daemon_threads = True
+    server.request_queue_size = 32
 
-print("Server running at http://0.0.0.0:8000")
+    print("Server running at http://0.0.0.0:8000")
 
-server.serve_forever()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nServer stopped.")
+    finally:
+        server.server_close()
