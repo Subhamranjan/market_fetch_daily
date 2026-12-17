@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Interactive Dhan candle downloader + PostgreSQL uploader.
+Interactive Dhan candle downloader + PostgreSQL uploader (multi-download session).
 
 Place this file in the same directory as:
     dhan_loader.py
@@ -17,7 +17,7 @@ Place this file in the same directory as:
     PGPASSWORD=...
 
 Run:
-    python candle_transfer.py
+    python3 terminal-download.py
 """
 
 import csv
@@ -44,13 +44,9 @@ TIMEFRAMES = {
     "6": ("Daily", "1d"),
 }
 
-INTRADAY_CHOICES = {
-    "1": ("1 minute", "1"),
-    "2": ("5 minutes", "5"),
-    "3": ("15 minutes", "15"),
-    "4": ("25 minutes", "25"),
-    "5": ("60 minutes", "60"),
-}
+
+class QuitSession(Exception):
+    """Raised when the user chooses to quit."""
 
 
 def ask(prompt, default=None):
@@ -61,12 +57,14 @@ def ask(prompt, default=None):
 
 def ask_date(label):
     while True:
-        value = ask(label)
+        value = ask(label + " (q to quit)")
+        if value.lower() in ("q", "quit"):
+            raise QuitSession
         try:
             datetime.strptime(value, "%Y-%m-%d")
             return value
         except ValueError:
-            print("Enter date in YYYY-MM-DD format.")
+            print("Enter date in YYYY-MM-DD format (or q to quit).")
 
 
 def safe_filename(value):
@@ -88,7 +86,9 @@ def choose_timeframe(allow_daily=True):
             print(f"{key}. {display_labels[key]}")
     allowed = set(TIMEFRAMES) if allow_daily else set(TIMEFRAMES) - {"6"}
     while True:
-        choice = input("Enter choice: ").strip()
+        choice = input("Enter choice (q to quit): ").strip()
+        if choice.lower() in ("q", "quit"):
+            raise QuitSession
         if choice in allowed:
             return TIMEFRAMES[choice]
         print("Invalid timeframe choice.")
@@ -96,7 +96,6 @@ def choose_timeframe(allow_daily=True):
 
 def get_master_frame(exchange=None):
     """Load the same Dhan instrument-master CSV used by dhan_loader."""
-    # load_master() refreshes/downloads the master if necessary.
     if exchange in ("NSE", "BSE"):
         dhan.load_master(exchange)
     else:
@@ -142,8 +141,10 @@ def choose_stock(exchange):
 
     while True:
         query = input(
-            "\nSearch by stock name or ticker (e.g. Reliance, TCS, HDFC): "
+            "\nSearch by stock name or ticker (e.g. Reliance, TCS, HDFC) [q to quit]: "
         ).strip()
+        if query.lower() in ("q", "quit"):
+            raise QuitSession
         if not query:
             print("Enter a search term.")
             continue
@@ -172,6 +173,24 @@ def choose_stock(exchange):
                 "provider_symbol": str(row["SEM_SMST_SECURITY_ID"]).split(".")[0],
             }
         print("Invalid selection.")
+
+
+def find_on_other_exchange(instrument, new_exchange):
+    """Find the same stock on another exchange: ticker first, then name,
+    then fall back to a manual search."""
+    rows = stock_options(new_exchange)
+    m = rows[rows["symbol"] == instrument["ticker"].upper()]
+    if m.empty:
+        m = rows[rows["name"].str.lower() == instrument["name"].lower()]
+    if m.empty:
+        print(f"\nNo automatic match on {new_exchange}. Search manually:")
+        return choose_stock(new_exchange)
+    row = m.iloc[0]
+    return {
+        "ticker": row["symbol"],
+        "name": row["name"],
+        "provider_symbol": str(row["SEM_SMST_SECURITY_ID"]).split(".")[0],
+    }
 
 
 def index_options():
@@ -210,7 +229,9 @@ def choose_index():
         raise RuntimeError("No index instruments found in Dhan's instrument master.")
 
     while True:
-        query = input("\nSearch index name (e.g. Nifty, Bank Nifty, Sensex): ").strip()
+        query = input("\nSearch index name (e.g. Nifty, Bank Nifty, Sensex) [q to quit]: ").strip()
+        if query.lower() in ("q", "quit"):
+            raise QuitSession
         if not query:
             print("Enter an index name.")
             continue
@@ -246,7 +267,9 @@ def choose_commodity():
         raise RuntimeError("No active MCX FUTCOM contracts found.")
 
     while True:
-        query = input("Search commodity/contract (e.g. GOLD, SILVER, CRUDEOIL): ").strip()
+        query = input("Search commodity/contract (e.g. GOLD, SILVER, CRUDEOIL) [q to quit]: ").strip()
+        if query.lower() in ("q", "quit"):
+            raise QuitSession
         if not query:
             print("Enter a search term.")
             continue
@@ -330,7 +353,7 @@ def download_frame(kind, instrument, exchange, interval, start, end):
         if interval == "1d":
             raise RuntimeError(
                 "The current dhan_loader.py provides Dhan index intraday history, "
-                "but no daily index-history fetch function. Choose 1m–60m."
+                "but no daily index-history fetch function. Choose 1m-60m."
             )
         df = dhan.fetch_index_intraday(
             instrument["ticker"], interval, start, end
@@ -383,7 +406,7 @@ def frame_to_upload_job(frame, job_info):
     return job
 
 
-def main():
+def pick_instrument():
     print("=" * 64)
     print("              DHAN CANDLE DOWNLOADER + POSTGRESQL")
     print("=" * 64)
@@ -392,37 +415,27 @@ def main():
     print("  2. BSE Stock")
     print("  3. NSE Index")
     print("  4. MCX Commodity Futures")
+    print("  q. Quit")
 
-    choice = input("\nEnter choice: ").strip()
-
+    choice = input("\nEnter choice: ").strip().lower()
     if choice in ("1", "2"):
         exchange = "NSE" if choice == "1" else "BSE"
-        instrument = choose_stock(exchange)
-        kind = "stock"
-        allow_daily = True
-    elif choice == "3":
-        exchange = "NSE"
-        instrument = choose_index()
-        kind = "index"
-        allow_daily = False
-    elif choice == "4":
-        exchange = "MCX"
-        instrument = choose_commodity()
-        kind = "commodity"
-        allow_daily = True
-    else:
-        print("Invalid choice.")
-        return
+        return "stock", exchange, choose_stock(exchange)
+    if choice == "3":
+        return "index", "NSE", choose_index()
+    if choice == "4":
+        return "commodity", "MCX", choose_commodity()
+    if choice in ("q", "quit"):
+        raise QuitSession
+    print("Invalid choice.")
+    return None
 
-    print(f"\nSelected: {instrument['name']} ({instrument['ticker']})")
-    if kind == "commodity":
-        print(f"Expiry: {instrument.get('expiry', 'N/A')}")
 
+def download_once(kind, exchange, instrument):
+    allow_daily = kind != "index"
     if kind == "index":
         print("\nIndex intraday history is supported by the current Dhan loader.")
-        label, interval = choose_timeframe(allow_daily=False)
-    else:
-        label, interval = choose_timeframe(allow_daily=allow_daily)
+    label, interval = choose_timeframe(allow_daily=allow_daily)
 
     start = ask_date("Enter start date (YYYY-MM-DD)")
     end = ask_date("Enter end date (YYYY-MM-DD)")
@@ -431,13 +444,9 @@ def main():
         return
 
     print(f"\nDownloading {instrument['ticker']} ({label}) from Dhan...")
-    frame, job_info = download_frame(
-        kind, instrument, exchange, interval, start, end
-    )
-
-    csv_path = save_csv(
-        frame, exchange, instrument["ticker"], job_info["timeframe"], start, end
-    )
+    frame, job_info = download_frame(kind, instrument, exchange, interval, start, end)
+    csv_path = save_csv(frame, exchange, instrument["ticker"],
+                        job_info["timeframe"], start, end)
 
     print("\nDownload completed.")
     print(f"Instrument : {instrument['name']} ({instrument['ticker']})")
@@ -464,9 +473,58 @@ def main():
     print(f"Local CSV retained: {csv_path}")
 
 
+def main():
+    while True:
+        picked = pick_instrument()
+        if picked is None:
+            continue
+        kind, exchange, instrument = picked
+
+        print(f"\nSelected: {instrument['name']} ({instrument['ticker']}) [{exchange}]")
+        if kind == "commodity":
+            print(f"Expiry: {instrument.get('expiry', 'N/A')}")
+
+        # Session loop: stay on this instrument until the user moves on.
+        while True:
+            try:
+                download_once(kind, exchange, instrument)
+            except QuitSession:
+                raise
+            except Exception as exc:  # a failed download shouldn't kill the session
+                print(f"\nERROR: {exc}", file=sys.stderr)
+
+            other = "BSE" if exchange == "NSE" else "NSE"
+            print("\nWhat next?")
+            print("  1. Another timeframe / date range (same instrument)")
+            if kind == "stock":
+                print(f"  2. Same stock on {other}")
+            print("  3. Pick a different instrument")
+            print("  0. Exit")
+            nxt = input("Enter choice: ").strip().lower()
+
+            if nxt == "1":
+                continue
+            if nxt == "2" and kind == "stock":
+                try:
+                    instrument = find_on_other_exchange(instrument, other)
+                    exchange = other
+                    print(f"\nSwitched to: {instrument['name']} "
+                          f"({instrument['ticker']}) [{exchange}]")
+                except QuitSession:
+                    raise
+                except Exception as exc:
+                    print(f"\nERROR: {exc}", file=sys.stderr)
+                continue
+            if nxt == "3":
+                break
+            raise QuitSession  # 0, q, or anything else exits
+
+
 if __name__ == "__main__":
     try:
         main()
+    except QuitSession:
+        print("\nBye.")
     except KeyboardInterrupt:
         print("\nCancelled by user.")
         sys.exit(130)
