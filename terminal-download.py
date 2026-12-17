@@ -61,7 +61,7 @@ def ask(prompt, default=None):
 
 def ask_date(label):
     while True:
-        value = ask(label, "2020-01-01" if label.lower().startswith("from") else None)
+        value = ask(label)
         try:
             datetime.strptime(value, "%Y-%m-%d")
             return value
@@ -74,13 +74,21 @@ def safe_filename(value):
 
 
 def choose_timeframe(allow_daily=True):
-    print("\nSelect candle timeframe:")
-    for key, (label, _) in TIMEFRAMES.items():
+    print("\nSelect timeframe:")
+    display_labels = {
+        "1": "1 Minute",
+        "2": "5 Minutes",
+        "3": "15 Minutes",
+        "4": "25 Minutes",
+        "5": "60 Minutes",
+        "6": "Daily",
+    }
+    for key in TIMEFRAMES:
         if allow_daily or key != "6":
-            print(f"  {key}. {label}")
+            print(f"{key}. {display_labels[key]}")
     allowed = set(TIMEFRAMES) if allow_daily else set(TIMEFRAMES) - {"6"}
     while True:
-        choice = input("Choice: ").strip()
+        choice = input("Enter choice: ").strip()
         if choice in allowed:
             return TIMEFRAMES[choice]
         print("Invalid timeframe choice.")
@@ -416,8 +424,8 @@ def main():
     else:
         label, interval = choose_timeframe(allow_daily=allow_daily)
 
-    start = ask_date("From date (YYYY-MM-DD)")
-    end = ask_date("To date (YYYY-MM-DD)")
+    start = ask_date("Enter start date (YYYY-MM-DD)")
+    end = ask_date("Enter end date (YYYY-MM-DD)")
     if end < start:
         print("End date must be on or after start date.")
         return
