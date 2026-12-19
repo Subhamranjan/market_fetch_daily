@@ -1,3 +1,4 @@
+from psycopg2 import sql
 import csv, gzip, json, re, http.cookiejar, io, os, shutil, subprocess, tempfile, time
 import urllib.request, urllib.parse
 from psycopg2.extensions import adapt
@@ -1196,14 +1197,17 @@ def get_historical_inventory(cur):
         )
     }
 
-
 def get_database_stats():
     conn = psycopg2.connect(**DB)
 
     try:
         with conn.cursor() as cur:
+
+            # --------------------------------
             # GET HISTORICAL INVENTORY
+            # --------------------------------
             historical_inventory = get_historical_inventory(cur)
+
             # --------------------------------
             # DATABASE SUMMARY
             # --------------------------------
@@ -1226,7 +1230,7 @@ def get_database_stats():
 
             # --------------------------------
             # GET PARENT TABLES
-            # Exclude child partitions from this list.
+            # Exclude child partitions
             # --------------------------------
             cur.execute("""
                 SELECT
@@ -1270,6 +1274,7 @@ def get_database_stats():
 
             # --------------------------------
             # PROCESS EACH PARENT TABLE
+            # USE EXACT ROW COUNTS
             # --------------------------------
             for parent in parent_rows:
 
@@ -1286,15 +1291,11 @@ def get_database_stats():
 
                 partitions = []
 
-                # --------------------------------
-                # GET CHILD PARTITIONS
-                # --------------------------------
                 if has_partitions:
 
                     cur.execute("""
                         SELECT
                             c.relname,
-                            COALESCE(s.n_live_tup, 0),
                             pg_table_size(c.oid),
                             pg_indexes_size(c.oid),
                             pg_total_relation_size(c.oid)
@@ -1304,9 +1305,6 @@ def get_database_stats():
                         JOIN pg_class c
                             ON c.oid = i.inhrelid
 
-                        LEFT JOIN pg_stat_user_tables s
-                            ON s.relid = c.oid
-
                         WHERE i.inhparent = %s
 
                         ORDER BY c.relname;
@@ -1314,7 +1312,6 @@ def get_database_stats():
 
                     child_rows = cur.fetchall()
 
-                    # Parent statistics should include its partitions.
                     estimated_rows = 0
                     data_bytes = 0
                     index_bytes = 0
@@ -1324,25 +1321,50 @@ def get_database_stats():
 
                         (
                             child_name,
-                            child_rows_est,
                             child_data,
                             child_index,
                             child_total
                         ) = child
 
-                        estimated_rows += child_rows_est
+                        # Exact row count for partition
+                        cur.execute(
+                            sql.SQL(
+                                "SELECT COUNT(*) FROM {}.{}"
+                            ).format(
+                                sql.Identifier("public"),
+                                sql.Identifier(child_name)
+                            )
+                        )
+
+                        child_row_count = cur.fetchone()[0]
+
+                        estimated_rows += child_row_count
                         data_bytes += child_data
                         index_bytes += child_index
                         total_bytes += child_total
 
                         partitions.append({
                             "table": child_name,
-                            "estimated_rows": child_rows_est,
+                            "estimated_rows": child_row_count,
                             "data_size": pg_size_pretty(child_data),
                             "index_size": pg_size_pretty(child_index),
                             "total_size": pg_size_pretty(child_total),
                             "total_bytes": child_total
                         })
+
+                else:
+
+                    # Exact row count for normal table
+                    cur.execute(
+                        sql.SQL(
+                            "SELECT COUNT(*) FROM {}.{}"
+                        ).format(
+                            sql.Identifier("public"),
+                            sql.Identifier(parent_name)
+                        )
+                    )
+
+                    estimated_rows = cur.fetchone()[0]
 
                 tables.append({
                     "table": parent_name,
@@ -1354,14 +1376,18 @@ def get_database_stats():
                     "is_partitioned": has_partitions,
                     "partitions": partitions
                 })
+
+            # --------------------------------
+            # RETURN DATABASE STATISTICS
+            # --------------------------------
             return {
-              "database": db_name,
-              "total_tables": total_tables,
-              "database_size": db_size,
-              "database_size_gb": float(db_size_gb),
-              "historical_inventory": historical_inventory,
-              "tables": tables
-}
+                "database": db_name,
+                "total_tables": total_tables,
+                "database_size": db_size,
+                "database_size_gb": float(db_size_gb),
+                "historical_inventory": historical_inventory,
+                "tables": tables
+            }
 
     finally:
         conn.close()
