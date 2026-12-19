@@ -72,7 +72,7 @@ def safe_filename(value):
 
 
 def choose_timeframe(allow_daily=True):
-    print("\\nSelect timeframe:")
+    print("\nSelect timeframe:")
     display_labels = {
         "1": "1 Minute",
         "2": "5 Minutes",
@@ -442,7 +442,7 @@ def pick_instrument():
 def download_once(kind, exchange, instrument):
     allow_daily = kind != "index"
     if kind == "index":
-        print("\\nIndex intraday history is supported by the current Dhan loader.")
+        print("\nIndex intraday history is supported by the current Dhan loader.")
         print("Daily index history is not supported by this script.")
 
     selected_timeframes = choose_timeframe(allow_daily=allow_daily)
@@ -453,13 +453,13 @@ def download_once(kind, exchange, instrument):
         print("End date must be on or after start date.")
         return
 
-    print(f"\\nInstrument : {instrument['name']} ({instrument['ticker']})")
+    print(f"\nInstrument : {instrument['name']} ({instrument['ticker']})")
     print(f"Exchange   : {exchange}")
     print(f"Date range : {start} to {end}")
     print(f"Timeframes : {len(selected_timeframes)}")
 
     confirm = input(
-        "\\nDownload and upload the selected timeframe data to PostgreSQL? [y/N]: "
+        "\nDownload and upload the selected timeframe data to PostgreSQL? [y/N]: "
     ).strip().lower()
     if confirm not in ("y", "yes"):
         print("Operation cancelled.")
@@ -470,7 +470,7 @@ def download_once(kind, exchange, instrument):
     total_candles = 0
 
     for position, (label, interval) in enumerate(selected_timeframes, start=1):
-        print("\\n" + "=" * 64)
+        print("\n" + "=" * 64)
         print(f"[{position}/{len(selected_timeframes)}] Downloading {label}...")
         print("=" * 64)
 
@@ -491,12 +491,12 @@ def download_once(kind, exchange, instrument):
             print(f"Downloaded : {len(frame):,} candles")
             print(f"CSV saved  : {csv_path}")
 
-            print("\\nFirst 3 candles:")
+            print("\nFirst 3 candles:")
             print(frame.head(3).to_string(index=False))
-            print("\\nLast 3 candles:")
+            print("\nLast 3 candles:")
             print(frame.tail(3).to_string(index=False))
 
-            print("\\nUploading this timeframe to PostgreSQL...")
+            print("\nUploading this timeframe to PostgreSQL...")
             job = frame_to_upload_job(frame, job_info)
             result = db_server.upload_jobs([job])
             print(result)
@@ -509,7 +509,7 @@ def download_once(kind, exchange, instrument):
             print(f"ERROR for {label}: {exc}", file=sys.stderr)
             print("Continuing with the next timeframe...")
 
-    print("\\n" + "=" * 64)
+    print("\n" + "=" * 64)
     print("DOWNLOAD + POSTGRESQL UPLOAD SUMMARY")
     print("=" * 64)
 
