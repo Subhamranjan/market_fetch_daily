@@ -148,6 +148,12 @@ class QuitSession(Exception):
 
 MAX_RETRIES = 5
 RETRY_DELAY_SECONDS = 2
+REQUEST_DELAY_SECONDS = 3
+
+
+class NoCandlesReturned(RuntimeError):
+    """The provider has no data for this instrument/date range."""
+
 
 
 def retry_call(
@@ -174,6 +180,11 @@ def retry_call(
                 raise RuntimeError("Provider returned no records.")
 
             return result
+
+        except NoCandlesReturned:
+            # Empty historical ranges are not transient errors.
+            # Do not waste retries; the yearly loop will continue.
+            raise
 
         except Exception as error:
             last_error = error
@@ -511,11 +522,14 @@ def index_options():
             + ", ".join(sorted(missing))
         )
 
-    rows = df[
+    segment_values = (
         df["SEM_SEGMENT"]
+        .fillna("")
         .astype(str)
-        .str.upper() == "I"
-    ].copy()
+        .str.strip()
+        .str.upper()
+    )
+    rows = df[segment_values.isin({"I", "IDX_I", "INDEX", "IDX"})].copy()
 
     name_columns = [
         col
@@ -734,7 +748,7 @@ def make_candle_frame(
 
     if df is None or df.empty:
 
-        raise RuntimeError(
+        raise NoCandlesReturned(
             "Dhan returned no candles for the selected "
             "instrument/date range."
         )
@@ -1288,43 +1302,65 @@ def download_dhan_frame(
             f"{instrument['ticker']} {interval}: {year_label}"
         )
 
-        try:
-            frame, current_job_info = retry_call(
-                lambda ys=year_start, ye=year_end: _download_dhan_frame_range(
+        request_attempt = 0
+        while True:
+            request_attempt += 1
+            try:
+                frame, current_job_info = _download_dhan_frame_range(
                     kind, instrument, exchange, interval,
-                    ys.isoformat(), ye.isoformat(),
-                ),
-                description=(
-                    f"Dhan {instrument['ticker']} {interval} {year}"
-                ),
-            )
-
-            required_ohlc = ["Open", "High", "Low", "Close"]
-            missing_columns = [
-                column for column in required_ohlc
-                if column not in frame.columns
-            ]
-            if missing_columns or frame.empty:
-                raise RuntimeError(
-                    "No usable OHLC data"
-                    + (f"; missing columns: {missing_columns}" if missing_columns else "")
+                    year_start.isoformat(), year_end.isoformat(),
                 )
 
-            frame = frame.dropna(subset=required_ohlc)
-            if frame.empty:
-                raise RuntimeError("No valid OHLC candles in this year.")
+                required_ohlc = ["Open", "High", "Low", "Close"]
+                missing_columns = [
+                    column for column in required_ohlc
+                    if column not in frame.columns
+                ]
+                if missing_columns:
+                    raise RuntimeError(
+                        f"Response missing OHLC columns: {missing_columns}"
+                    )
 
-            all_frames.append(frame)
-            job_info = current_job_info
-            print(f"Year {year}: loaded {len(frame):,} candles.")
+                frame = frame.dropna(subset=required_ohlc)
+                if frame.empty:
+                    raise NoCandlesReturned(
+                        "Dhan returned no candles for the selected "
+                        "instrument/date range."
+                    )
 
-        except Exception as error:
-            print(
-                f"Year {year}: no valid OHLC data after "
-                f"{MAX_RETRIES} attempts; skipping to next year.\n"
-                f"Reason: {error}"
-            )
-            continue
+                all_frames.append(frame)
+                job_info = current_job_info
+                print(f"Year {year}: loaded {len(frame):,} candles.")
+                break
+
+            except NoCandlesReturned as error:
+                print(
+                    f"Year {year}: no candles returned; "
+                    "skipping immediately to the next year.\n"
+                    f"Reason: {error}"
+                )
+                break
+
+            except Exception as error:
+                if request_attempt >= MAX_RETRIES:
+                    print(
+                        f"Year {year}: failed after {MAX_RETRIES} attempts; "
+                        "skipping to the next year.\n"
+                        f"Reason: {error}"
+                    )
+                    break
+
+                wait = RETRY_DELAY_SECONDS * request_attempt
+                print(
+                    f"Dhan {instrument['ticker']} {interval} {year} "
+                    f"failed ({request_attempt}/{MAX_RETRIES}): {error}"
+                )
+                print(f"Retrying in {wait} seconds...")
+                time.sleep(wait)
+
+            finally:
+                # Space requests to reduce the chance of Dhan rate limiting.
+                time.sleep(REQUEST_DELAY_SECONDS)
 
     if not all_frames:
         raise RuntimeError(
@@ -1889,19 +1925,13 @@ def download_once(
 
                 else:
 
-                    frame, job_info = retry_call(
-                        lambda: download_dhan_frame(
-                            kind,
-                            instrument,
-                            exchange,
-                            interval,
-                            start,
-                            end,
-                        ),
-                        description=(
-                            f"Dhan {instrument['ticker']} "
-                            f"{interval} download"
-                        ),
+                    frame, job_info = download_dhan_frame(
+                        kind,
+                        instrument,
+                        exchange,
+                        interval,
+                        start,
+                        end,
                     )
 
                 if frame.empty:
