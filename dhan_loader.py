@@ -511,6 +511,7 @@ def fetch_intraday(
     start,
     end,
     exchange="NSE",
+    skip_existing=None,
 ):
 
     interval = str(interval)
@@ -541,6 +542,10 @@ def fetch_intraday(
         chunks,
         start=1,
     ):
+
+        if skip_existing and skip_existing(chunk_start, chunk_end):
+            print(f"[{index}/{len(chunks)}] {chunk_start} to {chunk_end}: SKIPPED — already in PostgreSQL")
+            continue
 
         body = {
             "securityId": sid,
@@ -585,6 +590,7 @@ def fetch_index_intraday(
     interval,
     start,
     end,
+    skip_existing=None,
 ):
 
     interval = str(interval)
@@ -613,6 +619,10 @@ def fetch_index_intraday(
         chunks,
         start=1,
     ):
+
+        if skip_existing and skip_existing(chunk_start, chunk_end):
+            print(f"[{index}/{len(chunks)}] {chunk_start} to {chunk_end}: SKIPPED — already in PostgreSQL")
+            continue
 
         body = {
             "securityId": sid,
@@ -658,6 +668,7 @@ def fetch_commodity(
     interval,
     start,
     end,
+    skip_existing=None,
 ):
 
     interval = str(interval)
@@ -686,6 +697,10 @@ def fetch_commodity(
         chunks,
         start=1,
     ):
+
+        if skip_existing and skip_existing(chunk_start, chunk_end):
+            print(f"[{index}/{len(chunks)}] {chunk_start} to {chunk_end}: SKIPPED — already in PostgreSQL")
+            continue
 
         body = {
             "securityId": sid,
@@ -730,7 +745,12 @@ def fetch_daily(
     start,
     end,
     exchange="NSE",
+    skip_existing=None,
 ):
+
+    if skip_existing and skip_existing(pd.Timestamp(start).date(), pd.Timestamp(end).date()):
+        print(f"{start} to {end}: SKIPPED — already in PostgreSQL")
+        return _combine_frames([])
 
     sid = security_id(ticker, exchange)
 

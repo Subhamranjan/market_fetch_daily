@@ -1221,6 +1221,7 @@ def _download_dhan_frame_range(
     interval,
     start,
     end,
+    skip_existing=None,
 ):
 
     if kind == "stock":
@@ -1232,6 +1233,7 @@ def _download_dhan_frame_range(
                 start,
                 end,
                 exchange,
+                skip_existing=skip_existing,
             )
 
         else:
@@ -1242,6 +1244,7 @@ def _download_dhan_frame_range(
                 start,
                 end,
                 exchange,
+                skip_existing=skip_existing,
             )
 
         frame = make_candle_frame(
@@ -1273,6 +1276,7 @@ def _download_dhan_frame_range(
             interval.replace("m", ""),
             start,
             end,
+            skip_existing=skip_existing,
         )
 
         frame = make_candle_frame(
@@ -1299,6 +1303,7 @@ def _download_dhan_frame_range(
             start,
             end,
             interval,
+            skip_existing=skip_existing,
         )
 
         frame = make_candle_frame(
@@ -1331,11 +1336,11 @@ def download_dhan_frame(
     start,
     end,
 ):
-    """Download only years that do not already have candles in PostgreSQL.
+    """Check PostgreSQL before each Dhan date chunk and download missing chunks.
 
-    A year with one or more existing database candles is skipped completely.
-    Missing years are requested from Dhan independently. Valid years are
-    retained even if another year has no data or fails.
+    Existing chunks are skipped; missing chunks are requested independently.
+    Valid downloaded chunks are retained even if another chunk has no data
+    or fails.
     """
     start_date = date.fromisoformat(start)
     end_date = date.fromisoformat(end)
@@ -1370,23 +1375,22 @@ def download_dhan_frame(
             f"{instrument['ticker']} {interval}: {year_label}"
         )
 
-        # Check PostgreSQL before making any Dhan request.
-        existing_count = db_server.count_existing_candles(
-            ticker=instrument["ticker"],
-            exchange=job_info["exchange"],
-            timeframe=interval,
-            kind=kind,
-            start_date=year_start.isoformat(),
-            end_date=year_end.isoformat(),
-        )
+        # The Dhan loader calls this before EACH smaller API chunk.
+        skipped_chunks = []
 
-        if existing_count > 0:
-            database_skipped_years.append(year)
-            print(
-                f"Year {year}: SKIPPED — PostgreSQL already contains "
-                f"{existing_count:,} candle(s) in this date range."
+        def skip_chunk_if_in_database(chunk_start, chunk_end):
+            existing_count = db_server.count_existing_candles(
+                ticker=instrument["ticker"],
+                exchange=job_info["exchange"],
+                timeframe=interval,
+                kind=kind,
+                start_date=chunk_start.isoformat(),
+                end_date=chunk_end.isoformat(),
             )
-            continue
+            if existing_count > 0:
+                skipped_chunks.append((chunk_start, chunk_end, existing_count))
+                return True
+            return False
 
         request_attempt = 0
 
@@ -1401,6 +1405,7 @@ def download_dhan_frame(
                     interval,
                     year_start.isoformat(),
                     year_end.isoformat(),
+                    skip_existing=skip_chunk_if_in_database,
                 )
 
                 required_ohlc = ["Open", "High", "Low", "Close"]
@@ -1416,11 +1421,23 @@ def download_dhan_frame(
                 frame = frame.dropna(subset=required_ohlc)
 
                 if frame.empty:
+                    if skipped_chunks:
+                        print(
+                            f"Year {year}: no new candles requested; "
+                            f"{len(skipped_chunks)} chunk(s) already existed in PostgreSQL."
+                        )
+                        database_skipped_years.append(year)
+                        break
                     raise NoCandlesReturned(
                         "Dhan returned no candles for the selected "
                         "instrument/date range."
                     )
 
+                if skipped_chunks:
+                    print(
+                        f"Year {year}: skipped {len(skipped_chunks)} existing "
+                        "database chunk(s); downloaded remaining chunk(s)."
+                    )
                 all_frames.append(frame)
                 job_info = current_job_info
                 print(f"Year {year}: loaded {len(frame):,} candles.")
