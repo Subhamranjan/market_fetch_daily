@@ -388,22 +388,30 @@ def download_frame(kind, instrument, exchange, interval, start, end):
         }
 
     if kind == "index":
+
         if interval == "1d":
-            raise RuntimeError(
-                "The current dhan_loader.py provides Dhan index intraday history, "
-                "but no daily index-history fetch function. Choose 1m-60m."
+            df = dhan.fetch_index_daily(
+                instrument["ticker"],
+                start,
+                end,
             )
-        df = dhan.fetch_index_intraday(
-            instrument["ticker"], interval, start, end
-        )
+        else:
+            df = dhan.fetch_index_intraday(
+                instrument["ticker"],
+                interval,
+                start,
+                end,
+            )
+
         return make_candle_frame(df, interval), {
             "kind": "index",
             "ticker": instrument["ticker"],
             "exchange": "NSE",
-            "timeframe": f"{interval}m",
+            "timeframe": "1d" if interval == "1d" else f"{interval}m",
             "provider_symbol": instrument["provider_symbol"],
             "instrument_name": instrument["name"],
-        }
+            "instrument_name": instrument["name"],
+         }
 
     if kind == "commodity":
         df = dhan.fetch_commodity(
@@ -471,7 +479,7 @@ def pick_instrument():
 
 def download_once(kind, exchange, instruments):
     """Download every selected instrument using the same date/timeframe selection."""
-    allow_daily = kind != "index"
+    allow_daily = True
     if kind == "index":
         print("\nIndex intraday history is supported by the current Dhan loader.")
         print("Daily index history is not supported by this script.")

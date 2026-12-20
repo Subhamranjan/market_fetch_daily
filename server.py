@@ -182,19 +182,12 @@ def _store_candles(cur, ticker, exchange, timeframe, columns, rows, kind="EQUITY
             provider_symbol or ticker
         )
 
-    date_i = _find_col(
-        columns, "Date", "Index Date", "candle_time", "timestamp", "index_date"
-    )
-    oi = _find_col(columns, "Open", "open_index_value", "open_index_val")
-    hi = _find_col(columns, "High", "high_index_value", "high_index_val")
-    lo = _find_col(columns, "Low", "low_index_value", "low_index_val")
-    ci = _find_col(
-        columns, "Close", "closing_index_value",
-        "close_index_value", "close_index_val"
-    )
-    vi = _find_col(
-        columns, "Volume", "Shares Traded", "shares_traded", "traded_qty"
-    )
+    date_i = _find_col(columns, "Date", "Index Date", "candle_time", "timestamp", "index_date")
+    oi = _find_col(columns, "Open", "open_index_value", "open_index_val", "EOD_OPEN_INDEX_VAL")
+    hi = _find_col(columns, "High", "high_index_value", "high_index_val", "EOD_HIGH_INDEX_VAL")
+    lo = _find_col(columns, "Low", "low_index_value", "low_index_val", "EOD_LOW_INDEX_VAL")
+    ci = _find_col(columns, "Close", "closing_index_value", "close_index_value", "close_index_val", "EOD_CLOSE_INDEX_VAL")
+    vi = _find_col(columns, "Volume", "Shares Traded", "shares_traded", "traded_qty", "HIT_TRADED_QTY")
 
     if min(date_i, oi, hi, lo, ci) < 0:
         raise ValueError(
@@ -280,24 +273,43 @@ def _store_candles(cur, ticker, exchange, timeframe, columns, rows, kind="EQUITY
             if timeframe == "1d":
                 execute_values(cur, """
                     INSERT INTO indices_daily (
-                        instrument_id, candle_time, open, high, low, close,
-                        shares_traded, point_change, change,
-                        turnover_rs_cr, p_e, p_b, div_yield
+                        instrument_id,
+                        candle_time,
+                        open,
+                        high,
+                        low,
+                        close,
+                        shares_traded,
+                        point_change,
+                        change,
+                        turnover_rs_cr,
+                        p_e,
+                        p_b,
+                        div_yield
                     )
                     VALUES %s
                     ON CONFLICT (instrument_id, candle_time) DO NOTHING
                 """, prepared, page_size=1000)
+
             else:
                 execute_values(cur, f"""
                     INSERT INTO "{table}" (
-                        instrument_id, candle_time, open, high, low, close,
-                        shares_traded, point_change, change
+                        instrument_id,
+                        candle_time,
+                        open,
+                        high,
+                        low,
+                        close,
+                        shares_traded,
+                        point_change,
+                        change
                     )
                     VALUES %s
                     ON CONFLICT (instrument_id, candle_time) DO NOTHING
                 """, [r[:9] for r in prepared], page_size=1000)
 
             inserted = max(cur.rowcount, 0)
+
         else:
             inserted = 0
 
@@ -320,10 +332,12 @@ def _store_candles(cur, ticker, exchange, timeframe, columns, rows, kind="EQUITY
                 _number(_get(row, ci), True),
                 int(float(_get(row, vi) or 0)) if vi >= 0 else None
             )
+
             if store_open_interest:
                 candle += (
                     int(float(_get(row, oi_col) or 0)),
                 )
+
             prepared.append(candle)
 
         for _, stamp, *_ in prepared:
@@ -333,22 +347,36 @@ def _store_candles(cur, ticker, exchange, timeframe, columns, rows, kind="EQUITY
             if store_open_interest:
                 execute_values(cur, f"""
                     INSERT INTO "{table}" (
-                        instrument_id, candle_time, open, high, low, close,
-                        volume, open_interest
+                        instrument_id,
+                        candle_time,
+                        open,
+                        high,
+                        low,
+                        close,
+                        volume,
+                        open_interest
                     )
                     VALUES %s
                     ON CONFLICT (instrument_id, candle_time) DO NOTHING
                 """, prepared, page_size=1000)
+
             else:
                 execute_values(cur, f"""
                     INSERT INTO "{table}" (
-                        instrument_id, candle_time, open, high, low, close, volume
+                        instrument_id,
+                        candle_time,
+                        open,
+                        high,
+                        low,
+                        close,
+                        volume
                     )
                     VALUES %s
                     ON CONFLICT (instrument_id, candle_time) DO NOTHING
                 """, prepared, page_size=1000)
 
             inserted = max(cur.rowcount, 0)
+
         else:
             inserted = 0
 
