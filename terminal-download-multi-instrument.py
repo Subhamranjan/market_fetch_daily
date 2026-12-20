@@ -143,6 +143,56 @@ class QuitSession(Exception):
 
 
 # =========================================================
+# RETRY CONFIGURATION
+# =========================================================
+
+MAX_RETRIES = 5
+RETRY_DELAY_SECONDS = 2
+
+
+def retry_call(
+    operation,
+    description="data request",
+    attempts=MAX_RETRIES,
+    delay=RETRY_DELAY_SECONDS,
+):
+    """Retry a failed request, or a request that returns no usable data."""
+
+    last_error = None
+
+    for attempt in range(1, attempts + 1):
+        try:
+            result = operation()
+
+            if result is None:
+                raise RuntimeError("Provider returned None.")
+
+            if isinstance(result, pd.DataFrame) and result.empty:
+                raise RuntimeError("Provider returned an empty dataframe.")
+
+            if isinstance(result, (list, tuple)) and len(result) == 0:
+                raise RuntimeError("Provider returned no records.")
+
+            return result
+
+        except Exception as error:
+            last_error = error
+
+            if attempt < attempts:
+                wait = delay * attempt
+                print(
+                    f"\n{description} failed "
+                    f"({attempt}/{attempts}): {error}"
+                )
+                print(f"Retrying in {wait} seconds...")
+                time.sleep(wait)
+
+    raise RuntimeError(
+        f"{description} failed after {attempts} attempts: {last_error}"
+    ) from last_error
+
+
+# =========================================================
 # INPUT HELPERS
 # =========================================================
 
@@ -985,32 +1035,40 @@ def download_nse_index_history(
 
             # Use existing server.py implementation.
             # It accepts DD-MM-YYYY dates.
-            response = db_server.history_csv(
-                index,
-                batch_start.strftime("%d-%m-%Y"),
-                batch_end.strftime("%d-%m-%Y"),
-            )
-
-            if isinstance(response, tuple):
-
-                csv_text = response[0]
-                warning = (
-                    response[1]
-                    if len(response) > 1
-                    else None
+            def fetch_nse_batch():
+                response = db_server.history_csv(
+                    index,
+                    batch_start.strftime("%d-%m-%Y"),
+                    batch_end.strftime("%d-%m-%Y"),
                 )
 
-            else:
+                if isinstance(response, tuple):
+                    csv_text = response[0]
+                    warning = (
+                        response[1]
+                        if len(response) > 1
+                        else None
+                    )
+                else:
+                    csv_text = response
+                    warning = None
 
-                csv_text = response
-                warning = None
+                rows = parse_nse_csv(csv_text)
+
+                if not rows:
+                    raise RuntimeError(
+                        "NSE returned an empty/invalid CSV batch."
+                    )
+
+                return rows, warning
+
+            rows, warning = retry_call(
+                fetch_nse_batch,
+                description=f"NSE {index} batch {label}",
+            )
 
             if warning:
                 all_warnings.append(str(warning))
-
-            rows = parse_nse_csv(
-                csv_text
-            )
 
             all_rows.extend(rows)
 
@@ -1419,7 +1477,19 @@ def display_index_table(rows):
     print(header)
     print(separator)
 
-    for row in rows:
+    preview_rows = rows[:5]
+
+    if len(rows) > 10:
+        preview_rows += [None]
+        preview_rows += rows[-5:]
+    elif len(rows) > 5:
+        preview_rows += rows[5:]
+
+    for row in preview_rows:
+
+        if row is None:
+            print(" ... (middle records omitted) ...")
+            continue
 
         print(
             " | ".join(
@@ -1433,7 +1503,8 @@ def display_index_table(rows):
     print(separator)
 
     print(
-        f"Total records: {len(rows):,}"
+        f"Total records: {len(rows):,} "
+        f"(showing first 5 and last 5)"
     )
 
 
@@ -1448,24 +1519,19 @@ def display_frame(frame):
         print("No candles available.")
         return
 
-    print("\nFirst 3 candles:")
+    if len(frame) <= 10:
+        print("\nCandles (10 or fewer; showing all):")
+        print(frame.to_string(index=False))
+    else:
+        print("\nFirst 5 candles:")
+        print(frame.head(5).to_string(index=False))
+        print("\n... middle candles omitted ...")
+        print("\nLast 5 candles:")
+        print(frame.tail(5).to_string(index=False))
 
     print(
-        frame.head(3).to_string(
-            index=False
-        )
-    )
-
-    print("\nLast 3 candles:")
-
-    print(
-        frame.tail(3).to_string(
-            index=False
-        )
-    )
-
-    print(
-        f"\nTotal candles: {len(frame):,}"
+        f"\nTotal candles: {len(frame):,} "
+        f"(showing first 5 and last 5)"
     )
 
 
@@ -1736,13 +1802,19 @@ def download_once(
 
                 else:
 
-                    frame, job_info = download_dhan_frame(
-                        kind,
-                        instrument,
-                        exchange,
-                        interval,
-                        start,
-                        end,
+                    frame, job_info = retry_call(
+                        lambda: download_dhan_frame(
+                            kind,
+                            instrument,
+                            exchange,
+                            interval,
+                            start,
+                            end,
+                        ),
+                        description=(
+                            f"Dhan {instrument['ticker']} "
+                            f"{interval} download"
+                        ),
                     )
 
                 if frame.empty:
