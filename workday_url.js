@@ -114,22 +114,16 @@ async function loadDatabaseStats() {
 
         const inventory = data.historical_inventory || {};
 
-        // Index inventory
         renderInventory(
             "db-index-inventory",
             inventory.indices || []
         );
 
-        // Stock inventory
         renderInventory(
             "db-stock-inventory",
             inventory.stocks || []
         );
 
-        // Commodity inventory
-        renderCommodityInventory(
-            inventory.commodities || []
-        );
         // --------------------------------
         // DATABASE STORAGE MONITOR
         // Only estimated_rows > 0
@@ -650,6 +644,23 @@ async function fetchText(url) {
     if (!r.ok) throw new Error("HTTP " + r.status);
     return await r.text();
 }
+
+async function cacheDailyCsv(url, text) {
+    // /csv already saves server-fetched files. This also persists direct/CORS fallback results.
+    try {
+        const response = await fetch("/cache-daily", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url, text })
+        });
+        if (!response.ok) {
+            const message = await response.text();
+            console.warn("NSE daily cache save failed:", message);
+        }
+    } catch (error) {
+        console.warn("NSE daily cache endpoint unavailable:", error);
+    }
+}
 async function loadCsv(url) {
     const st = document.getElementById("status"), fb = document.getElementById("fallback");
     document.getElementById("csvwrap").style.display = "none";
@@ -663,6 +674,7 @@ async function loadCsv(url) {
             if (text.trim().startsWith("<")) throw new Error("Response is HTML, not CSV.");
             const count = showCSV(text);
             if (count === false) throw new Error("CSV contains no records.");
+            await cacheDailyCsv(url, text);
             st.className = "status"; st.textContent = "Loaded " + count + " rows."; return;
         } catch (e) { errors.push(e.message); }
     }
@@ -676,7 +688,15 @@ document.getElementById("file").addEventListener("change", e => {
     reader.onload = () => {
         const n = showCSV(reader.result);
         const st = document.getElementById("status");
-        if (n !== false) { st.className = "status"; st.textContent = `Loaded ${n} rows from ${f.name}`; }
+        if (n !== false) {
+            st.className = "status";
+            st.textContent = `Loaded ${n} rows from ${f.name}`;
+            const match = f.name.match(/^ind_close_all_(\d{8})\.csv$/i);
+            if (match) {
+                const url = "https://archives.nseindia.com/content/indices/" + f.name;
+                cacheDailyCsv(url, reader.result);
+            }
+        }
     };
     reader.onerror = () => { const st = document.getElementById("status"); st.className = "status err"; st.textContent = "Could not read the selected file."; };
     reader.readAsText(f);
@@ -709,38 +729,6 @@ function renderIndexList() {
     ).join("") || "<i>No match</i>";
     updateCount();
 }
-
-function renderCommodityInventory(rows) {
-
-    const tbody = document.getElementById("db-commodity-inventory");
-
-    if (!Array.isArray(rows) || rows.length === 0) {
-        tbody.innerHTML = `
-            <tr>
-                <td colspan="10" class="db-empty">
-                    No commodity historical data available.
-                </td>
-            </tr>
-        `;
-        return;
-    }
-
-    tbody.innerHTML = rows.map(item => `
-        <tr>
-            <td>${esc(item.exchange_id)}</td>
-            <td>${esc(item.commodity)}</td>
-            <td>${esc(item.contract)}</td>
-            <td>${esc(item.expiry || "—")}</td>
-            <td>${formatInventoryCell(item.daily)}</td>
-            <td>${formatInventoryCell(item["60m"])}</td>
-            <td>${formatInventoryCell(item["25m"])}</td>
-            <td>${formatInventoryCell(item["15m"])}</td>
-            <td>${formatInventoryCell(item["5m"])}</td>
-            <td>${formatInventoryCell(item["1m"])}</td>
-        </tr>
-    `).join("");
-}
-
 function toggleIndex(n, on) { if (on) sel.add(normName(n)); else sel.delete(normName(n)); renderIndexList(); refreshOut("d"); }
 function pickAll(on) {
     const f = normName(document.getElementById("idxFilter").value);
@@ -788,7 +776,11 @@ async function dailyRowsFor(maxBack = 0) {
                 const text = await fetchText(u);
                 if (text.trim().startsWith("<")) continue;
                 const rows = parseCSV(text);
-                if (rows.length > 1) { window._dailyDayUsed = new Date(d); return rows; }
+                if (rows.length > 1) {
+                    await cacheDailyCsv(url, text);
+                    window._dailyDayUsed = new Date(d);
+                    return rows;
+                }
             } catch (e) { }
         }
         d = workday(d, -1, hs);

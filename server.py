@@ -32,6 +32,126 @@ DB = dict(
 IDENT = re.compile(r"^[a-z_][a-z0-9_]*$")
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 
+# Shared NSE daily index CSV cache. Browser and terminal downloader use this folder.
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DAILY_CACHE_DIR = os.path.join(BASE_DIR, "daily_files")
+os.makedirs(DAILY_CACHE_DIR, exist_ok=True)
+
+
+def _daily_csv_url(day):
+    """Build the official NSE archive URL for a date (date or YYYY-MM-DD)."""
+    if isinstance(day, str):
+        day = datetime.strptime(day, "%Y-%m-%d").date()
+    stamp = day.strftime("%d%m%Y")
+    return (
+        "https://archives.nseindia.com/content/indices/"
+        f"ind_close_all_{stamp}.csv"
+    )
+
+
+def _daily_csv_filename(url):
+    """Validate and return the NSE archive daily CSV filename."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or parsed.hostname != "archives.nseindia.com":
+        raise ValueError("Only the official NSE archives host is allowed")
+    if parsed.path.count("/") != 3 or not parsed.path.startswith("/content/indices/"):
+        raise ValueError("Invalid NSE daily CSV path")
+    filename = os.path.basename(parsed.path)
+    match = re.fullmatch(r"ind_close_all_(\d{8})\.csv", filename, re.IGNORECASE)
+    if not match:
+        raise ValueError("Expected ind_close_all_DDMMYYYY.csv")
+    datetime.strptime(match.group(1), "%d%m%Y")
+    return filename
+
+
+def _validate_daily_csv(content):
+    if isinstance(content, str):
+        content = content.encode("utf-8-sig")
+    if not content or len(content) > MAX_UPLOAD_BYTES:
+        raise ValueError("Empty or oversized NSE CSV")
+    text = content.decode("utf-8-sig", errors="replace")
+    if text.lstrip().startswith("<"):
+        raise ValueError("NSE returned HTML instead of CSV")
+    first_line = text.splitlines()[0] if text.splitlines() else ""
+    normalized = re.sub(r"[^a-z]", "", first_line.lower())
+    if "indexname" not in normalized or "indexdate" not in normalized:
+        raise ValueError("CSV does not look like an NSE daily index file")
+    return content
+
+
+def save_daily_csv(url, content):
+    """Atomically save a validated NSE daily CSV into the shared cache."""
+    filename = _daily_csv_filename(url)
+    content = _validate_daily_csv(content)
+    os.makedirs(DAILY_CACHE_DIR, exist_ok=True)
+    path = os.path.join(DAILY_CACHE_DIR, filename)
+    temp_path = path + f".{os.getpid()}.tmp"
+    try:
+        with open(temp_path, "wb") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, path)
+    finally:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+    print(f"NSE DAILY CACHE: saved {filename}")
+    return path
+
+
+def get_nse_daily_csv(day, download_if_missing=True):
+    """Read shared cache first; download from NSE only when cache is missing."""
+    url = _daily_csv_url(day)
+    filename = _daily_csv_filename(url)
+    path = os.path.join(DAILY_CACHE_DIR, filename)
+
+    if os.path.isfile(path):
+        with open(path, "rb") as handle:
+            content = _validate_daily_csv(handle.read())
+        print(f"NSE DAILY CACHE: using {filename}")
+        return content, path, True
+
+    if not download_if_missing:
+        raise FileNotFoundError(f"NSE daily CSV is not cached: {filename}")
+
+    print(f"NSE DAILY CACHE: {filename} missing; downloading from NSE...")
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": UA,
+            "Accept": "text/csv,*/*;q=0.8",
+            "Referer": "https://www.nseindia.com/",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=45) as response:
+        content = response.read(MAX_UPLOAD_BYTES + 1)
+    path = save_daily_csv(url, content)
+    return content, path, False
+
+
+def get_nse_daily_csv_from_url(url):
+    """URL version used by the browser HTTP endpoint."""
+    filename = _daily_csv_filename(url)
+    path = os.path.join(DAILY_CACHE_DIR, filename)
+    if os.path.isfile(path):
+        with open(path, "rb") as handle:
+            content = _validate_daily_csv(handle.read())
+        print(f"NSE DAILY CACHE: serving {filename}")
+        return content, path, True
+
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": UA,
+            "Accept": "text/csv,*/*;q=0.8",
+            "Referer": "https://www.nseindia.com/",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=45) as response:
+        content = response.read(MAX_UPLOAD_BYTES + 1)
+    path = save_daily_csv(url, content)
+    return content, path, False
+
 
 MARKET_TABLES = {"1m":"market_1min", "5m":"market_5min", "15m":"market_15min",
                  "25m":"market_25min", "60m":"market_60min", "1d":"market_daily"}
@@ -1647,24 +1767,9 @@ class H(SimpleHTTPRequestHandler):
         # --------------------------------
         elif u.path == "/csv":
             url = q.get("url", [""])[0]
-
-            if not url.startswith("https://archives.nseindia.com/"):
-                self.send_error(400, "Only archives.nseindia.com allowed")
-                return
-
             try:
-                req = urllib.request.Request(
-                    url,
-                    headers={
-                        "User-Agent": UA,
-                        "Accept": "text/csv,*/*;q=0.8",
-                        "Referer": "https://www.nseindia.com/"
-                    }
-                )
-
-                with urllib.request.urlopen(req, timeout=30) as r:
-                    self.send_csv(r.read())
-
+                content, _path, _cached = get_nse_daily_csv_from_url(url)
+                self.send_csv(content)
             except urllib.error.HTTPError as e:
                 if e.code in (403, 503):
                     print(
@@ -1672,9 +1777,7 @@ class H(SimpleHTTPRequestHandler):
                         url.rsplit("/", 1)[-1],
                         "- NSE may be blocking or overloaded."
                     )
-
                 self.send_error(502, f"HTTP Error {e.code}: {e.reason}")
-
             except Exception as e:
                 self.send_error(502, str(e))
 
@@ -1834,6 +1937,25 @@ class H(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         u = urllib.parse.urlparse(self.path)
+
+        # Browser fallback/manual CSV persistence into the shared cache.
+        if u.path == "/cache-daily":
+            try:
+                n = int(self.headers.get("Content-Length", 0))
+                if n <= 0 or n > MAX_UPLOAD_BYTES:
+                    raise ValueError("Empty or oversized cache request")
+                body = json.loads(self.rfile.read(n))
+                path = save_daily_csv(body.get("url", ""), body.get("text", ""))
+                self.send_json({
+                    "success": True,
+                    "filename": os.path.basename(path),
+                    "path": path,
+                })
+            except Exception as e:
+                msg = str(e).replace("\n", " ")[:300]
+                print("DAILY CACHE ERROR:", msg)
+                self.send_json({"success": False, "error": msg}, 400)
+            return
 
         if u.path != "/upload":
             self.send_error(404)
