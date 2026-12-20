@@ -214,11 +214,12 @@ MASTER_CACHE_FILE = os.path.join(
     BASE_DIR,
     "dhan_instrument_master.csv"
 )
-
+# Compatibility with terminal-download-multi-instrument.py
+MASTER_CACHE = MASTER_CACHE_FILE
 _MASTER_CACHE = None
 
 
-def load_master(force_refresh=False):
+def load_master(exchange=None, force_refresh=False):
 
     global _MASTER_CACHE
 
