@@ -241,12 +241,13 @@ def _store_candles(cur, ticker, exchange, timeframe, columns, rows, kind="EQUITY
             try:
                 stamp = _as_timestamp(rawdate, timeframe == "1d")
             except ValueError:
-                # Also accept NSE dates such as 09-Dec-2026.
                 if timeframe != "1d":
                     raise
+
                 d = datetime.strptime(
                     str(rawdate).strip(), "%d-%b-%Y"
                 ).date()
+
                 stamp = datetime(
                     d.year, d.month, d.day,
                     9, 15,
@@ -269,10 +270,70 @@ def _store_candles(cur, ticker, exchange, timeframe, columns, rows, kind="EQUITY
                 _number(_get(row, yield_i)) if yield_i >= 0 else None,
             ))
 
+        # Calculate missing point change and percentage.
+        # Sort first so calculations work across the complete CSV,
+        # including when data arrives in multiple API chunks.
+        prepared.sort(key=lambda r: r[1])
+
+        previous_close = None
+
         if prepared:
+            cur.execute(
+                f"""
+                SELECT close
+                FROM "{table}"
+                WHERE instrument_id = %s
+                  AND candle_time < %s
+                ORDER BY candle_time DESC
+                LIMIT 1
+                """,
+                (iid, prepared[0][1])
+            )
+
+            previous_row = cur.fetchone()
+            if previous_row:
+                previous_close = float(previous_row[0])
+
+        calculated = []
+
+        for r in prepared:
+            close = r[5]
+            point_change = r[7]
+            change_pct = r[8]
+
+            if previous_close is not None and previous_close != 0:
+                calculated_point = close - previous_close
+                calculated_pct = (calculated_point / previous_close) * 100
+
+                if point_change is None:
+                    point_change = calculated_point
+
+                if change_pct is None:
+                    change_pct = calculated_pct
+
+            calculated.append(
+                r[:7] + (
+                    point_change,
+                    change_pct,
+                ) + r[9:]
+            )
+
+            previous_close = close
+
+        prepared = calculated
+
+        # Insert in manageable batches.
+        # RETURNING (xmax = 0) counts genuinely new rows, while
+        # existing rows with NULL change values are backfilled.
+        inserted = 0
+        batch_size = 1000
+
+        for offset in range(0, len(prepared), batch_size):
+            batch = prepared[offset:offset + batch_size]
+
             if timeframe == "1d":
-                execute_values(cur, """
-                    INSERT INTO indices_daily (
+                result = execute_values(cur, """
+                    INSERT INTO indices_daily AS existing (
                         instrument_id,
                         candle_time,
                         open,
@@ -288,12 +349,24 @@ def _store_candles(cur, ticker, exchange, timeframe, columns, rows, kind="EQUITY
                         div_yield
                     )
                     VALUES %s
-                    ON CONFLICT (instrument_id, candle_time) DO NOTHING
-                """, prepared, page_size=1000)
+                    ON CONFLICT (instrument_id, candle_time)
+                    DO UPDATE SET
+                        point_change = COALESCE(
+                            existing.point_change,
+                            EXCLUDED.point_change
+                        ),
+                        change = COALESCE(
+                            existing.change,
+                            EXCLUDED.change
+                        )
+                    WHERE existing.point_change IS NULL
+                       OR existing.change IS NULL
+                    RETURNING (xmax = 0) AS was_inserted
+                """, batch, page_size=batch_size, fetch=True)
 
             else:
-                execute_values(cur, f"""
-                    INSERT INTO "{table}" (
+                result = execute_values(cur, f"""
+                    INSERT INTO "{table}" AS existing (
                         instrument_id,
                         candle_time,
                         open,
@@ -305,13 +378,23 @@ def _store_candles(cur, ticker, exchange, timeframe, columns, rows, kind="EQUITY
                         change
                     )
                     VALUES %s
-                    ON CONFLICT (instrument_id, candle_time) DO NOTHING
-                """, [r[:9] for r in prepared], page_size=1000)
+                    ON CONFLICT (instrument_id, candle_time)
+                    DO UPDATE SET
+                        point_change = COALESCE(
+                            existing.point_change,
+                            EXCLUDED.point_change
+                        ),
+                        change = COALESCE(
+                            existing.change,
+                            EXCLUDED.change
+                        )
+                    WHERE existing.point_change IS NULL
+                       OR existing.change IS NULL
+                    RETURNING (xmax = 0) AS was_inserted
+                """, [r[:9] for r in batch],
+                    page_size=batch_size, fetch=True)
 
-            inserted = max(cur.rowcount, 0)
-
-        else:
-            inserted = 0
+            inserted += sum(1 for row in result if row[0])
 
     else:
         # Existing stock candle handling.
