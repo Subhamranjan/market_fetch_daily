@@ -310,16 +310,40 @@ def choose_commodity():
 
 
 def make_candle_frame(df, interval, include_oi=False):
+
     if df is None or df.empty:
-        raise RuntimeError("Dhan returned no candles for the selected instrument/date range.")
+        raise RuntimeError(
+            "Dhan returned no candles for the selected instrument/date range."
+        )
+
+    # --------------------------------------------------------
+    # Handle date/time column
+    # --------------------------------------------------------
+
+    if "datetime" in df.columns:
+        date_col = "datetime"
+
+    elif "ts" in df.columns:
+        date_col = "ts"
+
+    elif "date" in df.columns:
+        date_col = "date"
+
+    else:
+        raise RuntimeError(
+            f"No datetime column found. Available columns: {list(df.columns)}"
+        )
+
+    timestamps = pd.to_datetime(df[date_col])
 
     if interval == "1d":
-        if "date" in df.columns:
-            dates = df["date"].astype(str)
-        else:
-            dates = pd.to_datetime(df["ts"]).dt.strftime("%Y-%m-%d")
+        dates = timestamps.dt.strftime("%Y-%m-%d")
     else:
-        dates = pd.to_datetime(df["ts"]).dt.strftime("%Y-%m-%d %H:%M:%S")
+        dates = timestamps.dt.strftime("%Y-%m-%d %H:%M:%S")
+
+    # --------------------------------------------------------
+    # Build candle dataframe
+    # --------------------------------------------------------
 
     output = pd.DataFrame({
         "Date": dates,
@@ -327,16 +351,22 @@ def make_candle_frame(df, interval, include_oi=False):
         "High": pd.to_numeric(df["high"], errors="coerce"),
         "Low": pd.to_numeric(df["low"], errors="coerce"),
         "Close": pd.to_numeric(df["close"], errors="coerce"),
-        "Volume": pd.to_numeric(df["volume"], errors="coerce").fillna(0).astype("int64"),
+        "Volume": pd.to_numeric(
+            df["volume"], errors="coerce"
+        ).fillna(0).astype("int64"),
     })
 
     if include_oi and "open_interest" in df.columns:
         output["Open Interest"] = (
-            pd.to_numeric(df["open_interest"], errors="coerce")
-            .fillna(0).astype("int64")
+            pd.to_numeric(
+                df["open_interest"], errors="coerce"
+            ).fillna(0).astype("int64")
         )
 
-    output = output.dropna(subset=["Open", "High", "Low", "Close"])
+    output = output.dropna(
+        subset=["Open", "High", "Low", "Close"]
+    )
+
     return output.reset_index(drop=True)
 
 
