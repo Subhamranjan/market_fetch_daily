@@ -1143,7 +1143,7 @@ def download_nse_index_history(
 # DOWNLOAD DATA FROM DHAN
 # =========================================================
 
-def download_dhan_frame(
+def _download_dhan_frame_range(
     kind,
     instrument,
     exchange,
@@ -1250,6 +1250,93 @@ def download_dhan_frame(
     raise ValueError(
         "Unknown instrument type."
     )
+
+
+def download_dhan_frame(
+    kind,
+    instrument,
+    exchange,
+    interval,
+    start,
+    end,
+):
+    """Download one instrument in calendar-year chunks.
+
+    If a year has no valid OHLC candles, retry that year five times,
+    report it as skipped, and continue with the next year for the same
+    instrument. Valid data from other years is retained.
+    """
+    start_date = date.fromisoformat(start)
+    end_date = date.fromisoformat(end)
+
+    if end_date < start_date:
+        raise ValueError("End date cannot be earlier than start date.")
+
+    all_frames = []
+    job_info = None
+    total_years = end_date.year - start_date.year + 1
+
+    for year_number, year in enumerate(
+        range(start_date.year, end_date.year + 1), 1
+    ):
+        year_start = max(start_date, date(year, 1, 1))
+        year_end = min(end_date, date(year, 12, 31))
+        year_label = f"{year_start} to {year_end}"
+
+        print(
+            f"\n[{year_number}/{total_years}] "
+            f"{instrument['ticker']} {interval}: {year_label}"
+        )
+
+        try:
+            frame, current_job_info = retry_call(
+                lambda ys=year_start, ye=year_end: _download_dhan_frame_range(
+                    kind, instrument, exchange, interval,
+                    ys.isoformat(), ye.isoformat(),
+                ),
+                description=(
+                    f"Dhan {instrument['ticker']} {interval} {year}"
+                ),
+            )
+
+            required_ohlc = ["Open", "High", "Low", "Close"]
+            missing_columns = [
+                column for column in required_ohlc
+                if column not in frame.columns
+            ]
+            if missing_columns or frame.empty:
+                raise RuntimeError(
+                    "No usable OHLC data"
+                    + (f"; missing columns: {missing_columns}" if missing_columns else "")
+                )
+
+            frame = frame.dropna(subset=required_ohlc)
+            if frame.empty:
+                raise RuntimeError("No valid OHLC candles in this year.")
+
+            all_frames.append(frame)
+            job_info = current_job_info
+            print(f"Year {year}: loaded {len(frame):,} candles.")
+
+        except Exception as error:
+            print(
+                f"Year {year}: no valid OHLC data after "
+                f"{MAX_RETRIES} attempts; skipping to next year.\n"
+                f"Reason: {error}"
+            )
+            continue
+
+    if not all_frames:
+        raise RuntimeError(
+            f"No valid OHLC data found for {instrument['ticker']} "
+            f"({start} to {end}) across any requested year."
+        )
+
+    combined = pd.concat(all_frames, ignore_index=True)
+    combined = combined.drop_duplicates(subset=["Date"], keep="last")
+    combined = combined.sort_values("Date").reset_index(drop=True)
+
+    return combined, job_info
 
 
 # =========================================================
