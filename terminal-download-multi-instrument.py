@@ -301,7 +301,8 @@ def choose_timeframe(allow_daily=True):
 
         print("Invalid timeframe choice.")
 
-
+def normalize_search(value):
+    return re.sub(r"[^A-Z0-9]", "", str(value).upper())
 # =========================================================
 # Dhan INSTRUMENT MASTER
 # =========================================================
@@ -443,20 +444,12 @@ def choose_stock(exchange):
             print("Enter a search term.")
             continue
 
+        normalized_query = normalize_search(query)
+
+        normalized_names = rows["index_name"].apply(normalize_search)
+
         matches = rows[
-            rows["name"].str.contains(
-                query,
-                case=False,
-                na=False,
-                regex=False,
-            )
-            |
-            rows["symbol"].str.contains(
-                query,
-                case=False,
-                na=False,
-                regex=False,
-            )
+           normalized_names.str.contains(normalized_query, case=False, na=False, regex=False)
         ].head(30)
 
         if matches.empty:
