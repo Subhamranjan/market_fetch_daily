@@ -155,6 +155,9 @@ class NoCandlesReturned(RuntimeError):
     """The provider has no data for this instrument/date range."""
 
 
+class NoValidNSEOhlc(RuntimeError):
+    """An NSE yearly batch contains no complete, numeric OHLC rows."""
+
 
 def retry_call(
     operation,
@@ -181,9 +184,9 @@ def retry_call(
 
             return result
 
-        except NoCandlesReturned:
-            # Empty historical ranges are not transient errors.
-            # Do not waste retries; the yearly loop will continue.
+        except (NoCandlesReturned, NoValidNSEOhlc):
+            # Empty ranges / batches without valid OHLC are not transient.
+            # Skip immediately; the outer year loop continues.
             raise
 
         except Exception as error:
@@ -301,8 +304,7 @@ def choose_timeframe(allow_daily=True):
 
         print("Invalid timeframe choice.")
 
-def normalize_search(value):
-    return re.sub(r"[^A-Z0-9]", "", str(value).upper())
+
 # =========================================================
 # Dhan INSTRUMENT MASTER
 # =========================================================
@@ -444,12 +446,20 @@ def choose_stock(exchange):
             print("Enter a search term.")
             continue
 
-        normalized_query = normalize_search(query)
-
-        normalized_names = rows["index_name"].apply(normalize_search)
-
         matches = rows[
-           normalized_names.str.contains(normalized_query, case=False, na=False, regex=False)
+            rows["name"].str.contains(
+                query,
+                case=False,
+                na=False,
+                regex=False,
+            )
+            |
+            rows["symbol"].str.contains(
+                query,
+                case=False,
+                na=False,
+                regex=False,
+            )
         ].head(30)
 
         if matches.empty:
@@ -850,6 +860,41 @@ def get_index_value(row, column):
     return ""
 
 
+def valid_nse_ohlc_rows(rows):
+    """Keep only NSE rows with a valid date and complete numeric OHLC."""
+    valid = []
+    rejected = 0
+
+    for row in rows:
+        parsed_date = parse_index_date(row.get("Date", ""))
+        values = []
+        try:
+            for column in ("Open", "High", "Low", "Close"):
+                raw = str(row.get(column, "")).strip().replace(",", "")
+                if not raw:
+                    raise ValueError(f"{column} is blank")
+                number = float(raw)
+                if not pd.notna(number) or number <= 0:
+                    raise ValueError(f"{column} is not a valid positive number")
+                values.append(number)
+        except (TypeError, ValueError):
+            rejected += 1
+            continue
+
+        if not parsed_date:
+            rejected += 1
+            continue
+
+        # Keep source fields, but normalize OHLC to numeric values so that
+        # PostgreSQL validation never receives blank/non-numeric OHLC cells.
+        clean = dict(row)
+        for column, number in zip(("Open", "High", "Low", "Close"), values):
+            clean[column] = number
+        valid.append(clean)
+
+    return valid, rejected
+
+
 def parse_nse_csv(content):
 
     if isinstance(content, bytes):
@@ -1061,23 +1106,42 @@ def download_nse_index_history(
                     warning = None
 
                 rows = parse_nse_csv(csv_text)
+                valid_rows, rejected_rows = valid_nse_ohlc_rows(rows)
 
-                if not rows:
-                    raise RuntimeError(
-                        "NSE returned an empty/invalid CSV batch."
+                if not valid_rows:
+                    raise NoValidNSEOhlc(
+                        f"No rows with complete valid OHLC data "
+                        f"({len(rows)} source rows; {rejected_rows} rejected)."
                     )
 
-                return rows, warning
+                return valid_rows, warning, rejected_rows
 
-            rows, warning = retry_call(
-                fetch_nse_batch,
-                description=f"NSE {index} batch {label}",
-            )
+            try:
+                rows, warning, rejected_rows = retry_call(
+                    fetch_nse_batch,
+                    description=f"NSE {index} batch {label}",
+                )
+            except NoValidNSEOhlc:
+                raise
 
             if warning:
                 all_warnings.append(str(warning))
 
+            if rejected_rows:
+                print(
+                    f"\n{label}: ignored {rejected_rows:,} rows "
+                    "with missing/invalid OHLC or date."
+                )
+
             all_rows.extend(rows)
+            print(
+                f"\n{label}: retained {len(rows):,} valid OHLC rows."
+            )
+
+        except NoValidNSEOhlc as error:
+            failed_batches += 1
+            print(f"\nBatch skipped: {label}")
+            print(f"Reason: {error}")
 
         except Exception as error:
 
@@ -1136,7 +1200,7 @@ def download_nse_index_history(
     if failed_batches == len(batches):
 
         raise RuntimeError(
-            "All NSE index download batches failed."
+            "No NSE index batch returned valid OHLC rows; nothing was uploaded."
         )
 
     return (
