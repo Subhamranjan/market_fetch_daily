@@ -21,9 +21,12 @@ Run:
 """
 
 import csv
+import io
 import re
 import sys
-from datetime import datetime
+import time
+import urllib.error
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
@@ -311,102 +314,116 @@ def choose_commodity():
 
 def make_candle_frame(df, interval, include_oi=False):
     if df is None or df.empty:
-        raise RuntimeError(
-            "Dhan returned no candles for the selected instrument/date range."
-        )
+        raise RuntimeError("Dhan returned no candles for the selected instrument/date range.")
 
-    # --------------------------------
-    # FIND TIMESTAMP COLUMN
-    # --------------------------------
-    timestamp_candidates = [
-        "ts",
-        "timestamp",
-        "datetime",
-        "date_time",
-        "time",
-        "date",
-    ]
-
-    timestamp_col = next(
-        (
-            col for col in timestamp_candidates
-            if col in df.columns
-        ),
-        None
-    )
-
-    if timestamp_col is not None:
-        timestamps = pd.to_datetime(
-            df[timestamp_col],
-            errors="coerce"
-        )
-
-    elif isinstance(df.index, pd.DatetimeIndex):
-        timestamps = pd.Series(
-            pd.to_datetime(df.index),
-            index=df.index
-        )
-
-    else:
-        raise RuntimeError(
-            "Dhan response has no recognized timestamp column. "
-            f"Available columns: {list(df.columns)}"
-        )
-
-    if timestamps.isna().all():
-        raise RuntimeError(
-            f"Could not parse timestamp column: {timestamp_col}"
-        )
-
-    # --------------------------------
-    # FORMAT DATE
-    # --------------------------------
     if interval == "1d":
-        dates = timestamps.dt.strftime("%Y-%m-%d")
+        if "date" in df.columns:
+            dates = df["date"].astype(str)
+        else:
+            dates = pd.to_datetime(df["ts"]).dt.strftime("%Y-%m-%d")
     else:
-        dates = timestamps.dt.strftime("%Y-%m-%d %H:%M:%S")
-
-    # --------------------------------
-    # VALIDATE OHLC COLUMNS
-    # --------------------------------
-    required = ["open", "high", "low", "close", "volume"]
-
-    missing = [col for col in required if col not in df.columns]
-
-    if missing:
-        raise RuntimeError(
-            f"Dhan response missing columns: {missing}. "
-            f"Available columns: {list(df.columns)}"
-        )
+        dates = pd.to_datetime(df["ts"]).dt.strftime("%Y-%m-%d %H:%M:%S")
 
     output = pd.DataFrame({
-        "Date": dates.to_numpy(),
-        "Open": pd.to_numeric(df["open"], errors="coerce").to_numpy(),
-        "High": pd.to_numeric(df["high"], errors="coerce").to_numpy(),
-        "Low": pd.to_numeric(df["low"], errors="coerce").to_numpy(),
-        "Close": pd.to_numeric(df["close"], errors="coerce").to_numpy(),
-        "Volume": pd.to_numeric(
-            df["volume"], errors="coerce"
-        ).fillna(0).astype("int64").to_numpy(),
+        "Date": dates,
+        "Open": pd.to_numeric(df["open"], errors="coerce"),
+        "High": pd.to_numeric(df["high"], errors="coerce"),
+        "Low": pd.to_numeric(df["low"], errors="coerce"),
+        "Close": pd.to_numeric(df["close"], errors="coerce"),
+        "Volume": pd.to_numeric(df["volume"], errors="coerce").fillna(0).astype("int64"),
     })
 
     if include_oi and "open_interest" in df.columns:
         output["Open Interest"] = (
             pd.to_numeric(df["open_interest"], errors="coerce")
-            .fillna(0)
-            .astype("int64")
-            .to_numpy()
+            .fillna(0).astype("int64")
         )
 
-    output = output.dropna(
-        subset=["Date", "Open", "High", "Low", "Close"]
-    )
-
-    if output.empty:
-        raise RuntimeError("No valid OHLC candles after validation.")
-
+    output = output.dropna(subset=["Open", "High", "Low", "Close"])
     return output.reset_index(drop=True)
 
+
+
+def _normalize_nse_column(value):
+    return re.sub(r"[^a-z0-9]", "", str(value).lower())
+
+
+def download_nse_index_daily(instrument, start, end):
+    """Download daily index candles from NSE, using server.py's shared cache."""
+    current = datetime.strptime(start, "%Y-%m-%d").date()
+    end_date = datetime.strptime(end, "%Y-%m-%d").date()
+    wanted = _normalize_nse_column(instrument["ticker"])
+    records = []
+    missing_days = 0
+    checked_days = 0
+
+    while current <= end_date:
+        if current.weekday() < 5:
+            checked_days += 1
+            try:
+                content, cache_path, was_cached = db_server.get_nse_daily_csv(
+                    current.strftime("%Y-%m-%d")
+                )
+            except urllib.error.HTTPError as exc:
+                if exc.code in (404, 410):
+                    missing_days += 1  # NSE archive absent on holidays/non-trading days
+                    current += timedelta(days=1)
+                    continue
+                raise
+
+            daily = pd.read_csv(io.BytesIO(content), encoding="utf-8-sig")
+            columns = {_normalize_nse_column(c): c for c in daily.columns}
+            required = (
+                "indexname", "indexdate", "openindexvalue", "highindexvalue",
+                "lowindexvalue", "closingindexvalue"
+            )
+            absent = [c for c in required if c not in columns]
+            if absent:
+                raise RuntimeError(
+                    f"Unexpected NSE daily CSV columns in {cache_path}: "
+                    f"{list(daily.columns)}"
+                )
+
+            name_col = columns["indexname"]
+            rows = daily[
+                daily[name_col].astype(str).map(_normalize_nse_column) == wanted
+            ]
+            if not rows.empty:
+                row = rows.iloc[0]
+                candle_date = pd.to_datetime(
+                    row[columns["indexdate"]], errors="coerce", dayfirst=True
+                )
+                values = {
+                    "Date": candle_date.strftime("%Y-%m-%d") if pd.notna(candle_date) else None,
+                    "Open": pd.to_numeric(row[columns["openindexvalue"]], errors="coerce"),
+                    "High": pd.to_numeric(row[columns["highindexvalue"]], errors="coerce"),
+                    "Low": pd.to_numeric(row[columns["lowindexvalue"]], errors="coerce"),
+                    "Close": pd.to_numeric(row[columns["closingindexvalue"]], errors="coerce"),
+                    "Volume": 0,
+                }
+                volume_col = columns.get("volume")
+                if volume_col:
+                    volume = pd.to_numeric(row[volume_col], errors="coerce")
+                    values["Volume"] = int(volume) if pd.notna(volume) else 0
+                if values["Date"] and all(
+                    pd.notna(values[k]) for k in ("Open", "High", "Low", "Close")
+                ):
+                    records.append(values)
+
+            if not was_cached:
+                time.sleep(0.15)
+        current += timedelta(days=1)
+
+    if not records:
+        raise RuntimeError(
+            f"No NSE daily candles found for {instrument['ticker']} from "
+            f"{start} to {end}. Checked {checked_days} weekdays; "
+            f"{missing_days} dates had no NSE archive file."
+        )
+
+    frame = pd.DataFrame(records)
+    frame = frame.drop_duplicates(subset=["Date"]).sort_values("Date")
+    return frame.reset_index(drop=True)
 
 def download_frame(kind, instrument, exchange, interval, start, end):
     if kind == "stock":
@@ -427,10 +444,15 @@ def download_frame(kind, instrument, exchange, interval, start, end):
 
     if kind == "index":
         if interval == "1d":
-            raise RuntimeError(
-                "The current dhan_loader.py provides Dhan index intraday history, "
-                "but no daily index-history fetch function. Choose 1m-60m."
-            )
+            frame = download_nse_index_daily(instrument, start, end)
+            return frame, {
+                "kind": "index",
+                "ticker": instrument["ticker"],
+                "exchange": "NSE",
+                "timeframe": "1d",
+                "provider_symbol": instrument["provider_symbol"],
+                "instrument_name": instrument["name"],
+            }
         df = dhan.fetch_index_intraday(
             instrument["ticker"], interval, start, end
         )
@@ -524,12 +546,8 @@ def download_nse_daily_cache():
 
 def download_once(kind, exchange, instruments):
     """Download every selected instrument using the same date/timeframe selection."""
-    allow_daily = kind != "index"
-    if kind == "index":
-        print("\nIndex intraday history is supported by the current Dhan loader.")
-        print("Daily index history is not supported by this script.")
-
-    selected_timeframes = choose_timeframe(allow_daily=allow_daily)
+    # Daily is supported for indices through NSE's shared daily CSV cache.
+    selected_timeframes = choose_timeframe(allow_daily=True)
     start = ask_date("Enter start date (YYYY-MM-DD)")
     end = ask_date("Enter end date (YYYY-MM-DD)")
     if end < start:
