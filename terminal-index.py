@@ -3,15 +3,14 @@
 import csv
 import io
 import sys
-import time
 from datetime import date, datetime, timedelta
 
-from server import NSEClient
+from server import history_csv
 
 
-# ---------------------------------------------------------
-# INDEX MENU
-# ---------------------------------------------------------
+# =========================================================
+# CONFIGURATION
+# =========================================================
 
 INDICES = [
     "NIFTY 50",
@@ -40,8 +39,7 @@ INDICES = [
     "NIFTY SERVICES SECTOR",
 ]
 
-
-OUTPUT_COLUMNS = [
+COLUMNS = [
     "Date",
     "Open",
     "High",
@@ -56,13 +54,29 @@ OUTPUT_COLUMNS = [
     "Change %",
 ]
 
-
 ALIASES = {
-    "Date": ["date", "timestamp", "eod_date"],
-    "Open": ["open", "eod_open_index_val"],
-    "High": ["high", "eod_high_index_val"],
-    "Low": ["low", "eod_low_index_val"],
-    "Close": ["close", "closing index value", "eod_close_index_val"],
+    "Date": [
+        "date",
+        "timestamp",
+        "eod_date",
+    ],
+    "Open": [
+        "open",
+        "eod_open_index_val",
+    ],
+    "High": [
+        "high",
+        "eod_high_index_val",
+    ],
+    "Low": [
+        "low",
+        "eod_low_index_val",
+    ],
+    "Close": [
+        "close",
+        "closing index value",
+        "eod_close_index_val",
+    ],
     "Shares Traded": [
         "shares traded",
         "volume",
@@ -75,13 +89,24 @@ ALIASES = {
         "turnover_rs_cr",
         "eod_turnover",
     ],
-    "P/E": ["p/e", "pe", "pe ratio"],
-    "P/B": ["p/b", "pb", "pb ratio"],
-    "Div Yield": ["div yield", "dividend yield", "div_yield"],
+    "P/E": [
+        "p/e",
+        "pe",
+        "pe ratio",
+    ],
+    "P/B": [
+        "p/b",
+        "pb",
+        "pb ratio",
+    ],
+    "Div Yield": [
+        "div yield",
+        "dividend yield",
+        "div_yield",
+    ],
     "Point Change": [
         "point change",
         "points change",
-        "change",
         "eod_point_change",
     ],
     "Change %": [
@@ -93,40 +118,52 @@ ALIASES = {
 }
 
 
-# ---------------------------------------------------------
-# HELPERS
-# ---------------------------------------------------------
+# =========================================================
+# GENERAL HELPERS
+# =========================================================
 
 def normalize(value):
-    return str(value or "").strip().lower().replace("_", " ")
+    return (
+        str(value or "")
+        .strip()
+        .lower()
+        .replace("_", " ")
+    )
 
 
 def get_value(row, column):
-    aliases = [normalize(x) for x in ALIASES[column]]
+
+    aliases = [
+        normalize(value)
+        for value in ALIASES[column]
+    ]
 
     for key, value in row.items():
+
         if normalize(key) in aliases:
-            return value
+            return value if value is not None else ""
 
     return ""
 
 
-def parse_csv(content):
-    if isinstance(content, bytes):
-        content = content.decode("utf-8-sig")
+def parse_csv(csv_text):
 
-    if not isinstance(content, str):
+    if isinstance(csv_text, bytes):
+        csv_text = csv_text.decode("utf-8-sig")
+
+    if not isinstance(csv_text, str):
         raise TypeError(
-            f"Expected CSV text from NSEClient.history_csv(), "
-            f"received {type(content).__name__}"
+            f"Expected CSV text, received {type(csv_text).__name__}"
         )
 
-    content = content.strip()
+    csv_text = csv_text.strip()
 
-    if not content:
+    if not csv_text:
         return []
 
-    reader = csv.DictReader(io.StringIO(content))
+    reader = csv.DictReader(
+        io.StringIO(csv_text)
+    )
 
     if not reader.fieldnames:
         return []
@@ -135,296 +172,552 @@ def parse_csv(content):
 
 
 def normalize_rows(rows):
-    output = []
+
+    result = []
 
     for row in rows:
+
         item = {
             column: get_value(row, column)
-            for column in OUTPUT_COLUMNS
+            for column in COLUMNS
         }
 
         if item["Date"]:
-            output.append(item)
+            result.append(item)
 
-    return output
+    return result
 
 
-def print_progress(current, total, label):
-    percent = int(current / total * 100)
+def parse_date(value):
 
-    width = 40
-    filled = int(width * current / total)
+    value = str(value).strip()
 
-    bar = "#" * filled + "-" * (width - filled)
+    formats = [
+        "%d-%m-%Y",
+        "%d/%m/%Y",
+        "%Y-%m-%d",
+        "%d-%b-%Y",
+        "%d-%B-%Y",
+        "%d-%b",
+    ]
 
-    print(
-        f"\r[{bar}] {percent:3d}% "
-        f"{current}/{total} {label}",
-        end="",
-        flush=True,
+    for fmt in formats:
+
+        try:
+            parsed = datetime.strptime(value, fmt)
+
+            if fmt == "%d-%b":
+                return parsed.replace(year=date.today().year).date()
+
+            return parsed.date()
+
+        except ValueError:
+            continue
+
+    return None
+
+
+def sort_rows(rows):
+
+    return sorted(
+        rows,
+        key=lambda row: (
+            parse_date(row["Date"]) or date.min
+        )
     )
 
 
+# =========================================================
+# DATE BATCHES
+# =========================================================
+
 def date_batches(start_date, end_date):
-    """
-    Split the requested range into yearly batches.
-    """
 
     current = start_date
 
     while current <= end_date:
-        next_year = date(current.year + 1, 1, 1)
-        batch_end = min(end_date, next_year - timedelta(days=1))
+
+        next_year = date(
+            current.year + 1,
+            1,
+            1,
+        )
+
+        batch_end = min(
+            end_date,
+            next_year - timedelta(days=1),
+        )
 
         yield current, batch_end
 
         current = batch_end + timedelta(days=1)
 
 
-def download_history(client, index, start_date, end_date):
-    batches = list(date_batches(start_date, end_date))
+# =========================================================
+# PROGRESS BAR
+# =========================================================
+
+def print_progress(current, total, label):
+
+    percentage = int(
+        current / total * 100
+    )
+
+    width = 40
+
+    filled = int(
+        width * current / total
+    )
+
+    bar = (
+        "#" * filled
+        + "-" * (width - filled)
+    )
+
+    print(
+        f"\r[{bar}] "
+        f"{percentage:3d}% "
+        f"{current}/{total} "
+        f"{label}",
+        end="",
+        flush=True,
+    )
+
+
+# =========================================================
+# DOWNLOAD HISTORY
+# =========================================================
+
+def download_history(index, start_date, end_date):
+
+    batches = list(
+        date_batches(start_date, end_date)
+    )
 
     all_rows = []
+    all_warnings = []
 
-    print(f"\nDownloading: {index}")
-    print(f"From       : {start_date}")
-    print(f"To         : {end_date}")
-    print(f"Batches    : {len(batches)}\n")
+    failed_batches = 0
 
-    for number, (batch_start, batch_end) in enumerate(batches, 1):
+    print("\n" + "=" * 80)
+    print("NSE INDEX HISTORICAL DATA DOWNLOAD")
+    print("=" * 80)
+
+    print(f"Index       : {index}")
+    print(f"Start date  : {start_date}")
+    print(f"End date    : {end_date}")
+    print(f"Total batch : {len(batches)}")
+    print()
+
+    for number, (batch_start, batch_end) in enumerate(
+        batches,
+        start=1,
+    ):
 
         label = (
             f"{batch_start} to {batch_end}"
         )
 
         try:
-            content = client.history_csv(
+
+            # Existing server.py function.
+            # Its date arguments use DD-MM-YYYY.
+            csv_text, warning = history_csv(
                 index,
-                batch_start,
-                batch_end,
+                batch_start.strftime("%d-%m-%Y"),
+                batch_end.strftime("%d-%m-%Y"),
             )
 
-            rows = parse_csv(content)
-            all_rows.extend(normalize_rows(rows))
+            if warning:
+                all_warnings.append(str(warning))
+
+            rows = parse_csv(csv_text)
+
+            normalized = normalize_rows(rows)
+
+            all_rows.extend(normalized)
 
         except Exception as error:
-            print(f"\nBatch failed: {label}")
-            print(f"Error: {error}")
 
-        print_progress(number, len(batches), label)
+            failed_batches += 1
+
+            print(
+                f"\nBatch failed: {label}"
+            )
+
+            print(
+                f"Error: {error}"
+            )
+
+        print_progress(
+            number,
+            len(batches),
+            label,
+        )
 
     print("\n")
 
     # Remove duplicate dates.
-    unique = {}
+    unique_rows = {}
 
     for row in all_rows:
-        unique[row["Date"]] = row
 
-    result = list(unique.values())
+        unique_rows[row["Date"]] = row
 
-    result.sort(
-        key=lambda x: datetime.strptime(
-            x["Date"], "%d-%m-%Y"
-        ) if "-" in x["Date"] and len(x["Date"]) == 10
-        else x["Date"]
+    result = sort_rows(
+        list(unique_rows.values())
     )
 
-    return result
+    successful_batches = (
+        len(batches) - failed_batches
+    )
+
+    print("\nDownload completed.")
+
+    print(
+        f"Successful batches: "
+        f"{successful_batches}/{len(batches)}"
+    )
+
+    print(
+        f"Failed batches    : "
+        f"{failed_batches}"
+    )
+
+    print(
+        f"Total records     : "
+        f"{len(result)}"
+    )
+
+    return result, all_warnings, failed_batches
 
 
-# ---------------------------------------------------------
-# DISPLAY
-# ---------------------------------------------------------
+# =========================================================
+# TODAY ONLY
+# =========================================================
 
-def display_warnings(rows):
-    print("\nData validation warnings:")
+def download_today(index):
+
+    today = date.today()
+
+    print("\nDownloading today's index data...")
+
+    return download_history(
+        index,
+        today,
+        today,
+    )
+
+
+# =========================================================
+# WARNINGS
+# =========================================================
+
+def display_warnings(rows, download_warnings):
+
+    print("\n" + "=" * 80)
+    print("DATA VALIDATION WARNINGS")
+    print("=" * 80)
 
     total = len(rows)
 
-    for column in ["P/E", "P/B", "Div Yield"]:
+    if total == 0:
+        print("No records available for validation.")
+        return
+
+    for column in [
+        "P/E",
+        "P/B",
+        "Div Yield",
+    ]:
+
         missing = sum(
-            1 for row in rows
+            1
+            for row in rows
             if not str(row[column]).strip()
         )
 
-        percent = (
+        available = total - missing
+
+        percentage = (
             missing / total * 100
-            if total else 0
         )
 
         print(
-            f"  {column:12}: "
-            f"{missing} missing / {total} "
-            f"({percent:.2f}%)"
+            f"{column:15} "
+            f"Available: {available:6} | "
+            f"Missing: {missing:6} | "
+            f"Missing %: {percentage:6.2f}%"
         )
 
+    if download_warnings:
 
-def format_value(value):
-    value = str(value or "").strip()
+        print("\nNSE download warnings:")
 
-    if not value:
-        return "-"
+        for warning in dict.fromkeys(download_warnings):
+            print(f"- {warning}")
 
-    return value
 
+# =========================================================
+# TABLE DISPLAY
+# =========================================================
 
 def display_table(rows):
+
     if not rows:
         print("\nNo historical records found.")
         return
 
-    widths = {
-        column: max(
+    widths = {}
+
+    for column in COLUMNS:
+
+        widths[column] = max(
             len(column),
             max(
-                len(format_value(row[column]))
+                len(str(row[column] or "-"))
                 for row in rows
             ),
         )
-        for column in OUTPUT_COLUMNS
-    }
 
     header = " | ".join(
         column.ljust(widths[column])
-        for column in OUTPUT_COLUMNS
+        for column in COLUMNS
     )
 
     separator = "-+-".join(
         "-" * widths[column]
-        for column in OUTPUT_COLUMNS
+        for column in COLUMNS
     )
 
-    print("\n" + header)
+    print("\n" + "=" * 80)
+    print("INDEX HISTORICAL DATA")
+    print("=" * 80)
+
+    print(header)
     print(separator)
 
     for row in rows:
+
         print(
             " | ".join(
-                format_value(row[column]).ljust(widths[column])
-                for column in OUTPUT_COLUMNS
+                str(row[column] or "-").ljust(
+                    widths[column]
+                )
+                for column in COLUMNS
             )
         )
 
-    print(f"\nTotal records: {len(rows)}")
+    print(separator)
+
+    print(
+        f"Total records: {len(rows)}"
+    )
 
 
-# ---------------------------------------------------------
-# MAIN
-# ---------------------------------------------------------
+# =========================================================
+# INDEX SELECTION
+# =========================================================
 
-def main():
+def select_index():
 
-    print("=" * 75)
-    print("             NSE INDEX HISTORICAL DATA DOWNLOADER")
-    print("=" * 75)
+    print("\n" + "=" * 80)
+    print("SELECT INDEX")
+    print("=" * 80)
 
-    print("\nSelect index:\n")
+    for number, index in enumerate(
+        INDICES,
+        start=1,
+    ):
 
-    for number, index in enumerate(INDICES, 1):
-        print(f"{number:2}. {index}")
+        print(
+            f"{number:2}. {index}"
+        )
 
     print()
 
     while True:
-        choice = input("Enter index number (q to quit): ").strip()
+
+        choice = input(
+            "Enter index number (q to quit): "
+        ).strip()
 
         if choice.lower() == "q":
-            return
+            return None
 
-        if choice.isdigit() and 1 <= int(choice) <= len(INDICES):
-            index = INDICES[int(choice) - 1]
-            break
+        if choice.isdigit():
 
-        print("Invalid selection.")
+            number = int(choice)
 
-    print(f"\nSelected: {index}")
+            if 1 <= number <= len(INDICES):
 
-    print("\nSelect download mode:")
+                return INDICES[number - 1]
+
+        print("Invalid selection. Try again.")
+
+
+# =========================================================
+# DOWNLOAD MODE
+# =========================================================
+
+def select_mode():
+
+    print("\nSELECT DOWNLOAD MODE")
+    print("-" * 40)
+
     print("1. Download History")
     print("2. Today Only")
 
     while True:
-        mode = input("\nEnter choice: ").strip()
 
-        if mode in ("1", "2"):
-            break
+        choice = input(
+            "\nEnter choice: "
+        ).strip()
+
+        if choice in ("1", "2"):
+            return choice
 
         print("Invalid choice.")
 
-    today = date.today()
+
+# =========================================================
+# DATE INPUT
+# =========================================================
+
+def select_dates():
+
+    print("\nENTER DATE RANGE")
+    print("Format: YYYY-MM-DD")
+
+    while True:
+
+        try:
+
+            start_text = input(
+                "Start date: "
+            ).strip()
+
+            start_date = date.fromisoformat(
+                start_text
+            )
+
+            end_text = input(
+                f"End date [{date.today()}]: "
+            ).strip()
+
+            if end_text:
+
+                end_date = date.fromisoformat(
+                    end_text
+                )
+
+            else:
+
+                end_date = date.today()
+
+            if start_date > end_date:
+
+                print(
+                    "Start date cannot be after end date."
+                )
+
+                continue
+
+            if end_date > date.today():
+
+                print(
+                    "End date cannot be in the future."
+                )
+
+                continue
+
+            return start_date, end_date
+
+        except ValueError:
+
+            print(
+                "Invalid date. Use YYYY-MM-DD."
+            )
+
+
+# =========================================================
+# MAIN
+# =========================================================
+
+def main():
+
+    print("\n")
+    print("=" * 80)
+    print("                 NSE INDEX TERMINAL DOWNLOADER")
+    print("=" * 80)
+
+    index = select_index()
+
+    if index is None:
+        print("\nExiting.")
+        return
+
+    print(f"\nSelected index: {index}")
+
+    mode = select_mode()
 
     if mode == "1":
 
-        print("\nEnter date range.")
-
-        while True:
-            try:
-                start_text = input(
-                    "Start date (YYYY-MM-DD): "
-                ).strip()
-
-                start_date = date.fromisoformat(start_text)
-
-                end_text = input(
-                    f"End date (YYYY-MM-DD) [{today}]: "
-                ).strip()
-
-                end_date = (
-                    date.fromisoformat(end_text)
-                    if end_text else today
-                )
-
-                if start_date > end_date:
-                    print("Start date cannot be after end date.")
-                    continue
-
-                break
-
-            except ValueError:
-                print("Invalid date. Use YYYY-MM-DD.")
+        start_date, end_date = select_dates()
 
     else:
-        start_date = today
-        end_date = today
 
-    print("\nConnecting to NSE...")
+        start_date = date.today()
+        end_date = date.today()
 
-    try:
-        client = NSEClient()
-    except Exception as error:
-        print(f"Unable to initialize NSE client: {error}")
-        return
+    print("\nPreparing download...")
 
     try:
-        rows = download_history(
-            client,
+
+        rows, warnings, failed = download_history(
             index,
             start_date,
             end_date,
         )
 
     except Exception as error:
+
         print(f"\nDownload failed: {error}")
         return
 
-    print("=" * 75)
+    print("\n" + "=" * 80)
     print("DOWNLOAD SUMMARY")
-    print("=" * 75)
+    print("=" * 80)
 
-    print(f"Index       : {index}")
-    print(f"Records     : {len(rows)}")
-    print(f"Start date  : {start_date}")
-    print(f"End date    : {end_date}")
-    print("Status      : Completed")
+    print(f"Index          : {index}")
+    print(f"Start date     : {start_date}")
+    print(f"End date       : {end_date}")
+    print(f"Total records  : {len(rows)}")
+    print(f"Failed batches : {failed}")
+    print(
+        f"Status         : "
+        f"{'Completed' if failed == 0 else 'Partially completed'}"
+    )
 
-    display_warnings(rows)
+    display_warnings(
+        rows,
+        warnings,
+    )
+
     display_table(rows)
 
 
+# =========================================================
+# ENTRY POINT
+# =========================================================
+
 if __name__ == "__main__":
+
     try:
+
         main()
+
     except KeyboardInterrupt:
+
         print("\n\nDownload cancelled.")
         sys.exit(0)
