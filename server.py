@@ -533,6 +533,98 @@ def upload_jobs(jobs):
     finally:
         conn.close()
 
+
+def count_existing_candles(
+    ticker,
+    exchange,
+    timeframe,
+    kind,
+    start_date,
+    end_date,
+):
+    """Return the number of candles already stored in the requested range."""
+    exchange = str(exchange).strip().upper()
+    timeframe = str(timeframe).strip()
+    kind = str(kind).strip().lower()
+
+    if kind == "index":
+        instrument_type = "INDEX"
+        table = INDEX_TABLES.get(timeframe)
+    elif kind == "commodity":
+        instrument_type = "COMMODITY"
+        table = MARKET_TABLES.get(timeframe)
+    elif kind == "stock":
+        instrument_type = "EQUITY"
+        table = MARKET_TABLES.get(timeframe)
+    else:
+        raise ValueError(f"Unsupported instrument kind: {kind}")
+
+    if not table:
+        raise ValueError(f"Unsupported timeframe: {timeframe}")
+
+    normalized_ticker = re.sub(
+        r"[^a-z0-9]", "", str(ticker).strip().lower()
+    )
+
+    conn = psycopg2.connect(**DB)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT i.id
+                FROM instruments i
+                JOIN exchanges e ON e.id = i.exchange_id
+                WHERE e.exchange_code = %s
+                  AND i.instrument_type = %s
+                  AND (
+                    UPPER(i.ticker) = UPPER(%s)
+                    OR regexp_replace(
+                        lower(COALESCE(i.ticker, '')),
+                        '[^a-z0-9]', '', 'g'
+                    ) = %s
+                    OR regexp_replace(
+                        lower(COALESCE(i.instrument_name, '')),
+                        '[^a-z0-9]', '', 'g'
+                    ) = %s
+                  )
+                ORDER BY i.id
+                """,
+                (
+                    exchange,
+                    instrument_type,
+                    str(ticker).strip(),
+                    normalized_ticker,
+                    normalized_ticker,
+                ),
+            )
+            matches = cur.fetchall()
+
+            if not matches:
+                return 0
+
+            if len(matches) > 1:
+                raise ValueError(
+                    f"Multiple database instruments match "
+                    f"{ticker} ({exchange}, {instrument_type}): "
+                    f"{[row[0] for row in matches]}"
+                )
+
+            instrument_id = matches[0][0]
+            cur.execute(
+                f"""
+                SELECT COUNT(*)
+                FROM "{table}"
+                WHERE instrument_id = %s
+                  AND candle_time >= %s
+                  AND candle_time < (%s::date + INTERVAL '1 day')
+                """,
+                (instrument_id, start_date, end_date),
+            )
+            return int(cur.fetchone()[0] or 0)
+    finally:
+        conn.close()
+
+
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 HOME = "https://www.nseindia.com"

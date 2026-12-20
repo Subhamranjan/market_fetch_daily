@@ -25,7 +25,7 @@ INTRADAY_INTERVALS = {"1", "5", "15", "25", "60"}
 # Request management
 MAX_API_ATTEMPTS = 5
 API_RETRY_BASE_DELAY = 2
-API_MIN_REQUEST_INTERVAL = 0.25
+API_MIN_REQUEST_INTERVAL = 3.0
 
 # Dhan historical API supports up to 90 days per intraday request.
 # Use 85 days to stay below the limit.

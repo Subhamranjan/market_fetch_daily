@@ -1331,11 +1331,11 @@ def download_dhan_frame(
     start,
     end,
 ):
-    """Download one instrument in calendar-year chunks.
+    """Download only years that do not already have candles in PostgreSQL.
 
-    If a year has no valid OHLC candles, retry that year five times,
-    report it as skipped, and continue with the next year for the same
-    instrument. Valid data from other years is retained.
+    A year with one or more existing database candles is skipped completely.
+    Missing years are requested from Dhan independently. Valid years are
+    retained even if another year has no data or fails.
     """
     start_date = date.fromisoformat(start)
     end_date = date.fromisoformat(end)
@@ -1343,8 +1343,19 @@ def download_dhan_frame(
     if end_date < start_date:
         raise ValueError("End date cannot be earlier than start date.")
 
+    job_info = {
+        "kind": kind,
+        "ticker": instrument["ticker"],
+        "exchange": "MCX" if kind == "commodity" else exchange,
+        "timeframe": interval,
+        "provider_symbol": instrument["provider_symbol"],
+        "instrument_name": instrument["name"],
+    }
+
     all_frames = []
-    job_info = None
+    database_skipped_years = []
+    no_data_years = []
+    failed_years = []
     total_years = end_date.year - start_date.year + 1
 
     for year_number, year in enumerate(
@@ -1359,13 +1370,37 @@ def download_dhan_frame(
             f"{instrument['ticker']} {interval}: {year_label}"
         )
 
+        # Check PostgreSQL before making any Dhan request.
+        existing_count = db_server.count_existing_candles(
+            ticker=instrument["ticker"],
+            exchange=job_info["exchange"],
+            timeframe=interval,
+            kind=kind,
+            start_date=year_start.isoformat(),
+            end_date=year_end.isoformat(),
+        )
+
+        if existing_count > 0:
+            database_skipped_years.append(year)
+            print(
+                f"Year {year}: SKIPPED — PostgreSQL already contains "
+                f"{existing_count:,} candle(s) in this date range."
+            )
+            continue
+
         request_attempt = 0
+
         while True:
             request_attempt += 1
+
             try:
                 frame, current_job_info = _download_dhan_frame_range(
-                    kind, instrument, exchange, interval,
-                    year_start.isoformat(), year_end.isoformat(),
+                    kind,
+                    instrument,
+                    exchange,
+                    interval,
+                    year_start.isoformat(),
+                    year_end.isoformat(),
                 )
 
                 required_ohlc = ["Open", "High", "Low", "Close"]
@@ -1379,6 +1414,7 @@ def download_dhan_frame(
                     )
 
                 frame = frame.dropna(subset=required_ohlc)
+
                 if frame.empty:
                     raise NoCandlesReturned(
                         "Dhan returned no candles for the selected "
@@ -1391,18 +1427,20 @@ def download_dhan_frame(
                 break
 
             except NoCandlesReturned as error:
+                no_data_years.append(year)
                 print(
                     f"Year {year}: no candles returned; "
-                    "skipping immediately to the next year.\n"
+                    "moving directly to the next year without retries.\n"
                     f"Reason: {error}"
                 )
                 break
 
             except Exception as error:
                 if request_attempt >= MAX_RETRIES:
+                    failed_years.append(year)
                     print(
                         f"Year {year}: failed after {MAX_RETRIES} attempts; "
-                        "skipping to the next year.\n"
+                        "moving to the next year.\n"
                         f"Reason: {error}"
                     )
                     break
@@ -1415,11 +1453,24 @@ def download_dhan_frame(
                 print(f"Retrying in {wait} seconds...")
                 time.sleep(wait)
 
-            finally:
-                # Space requests to reduce the chance of Dhan rate limiting.
-                time.sleep(REQUEST_DELAY_SECONDS)
+    job_info["database_skipped_years"] = database_skipped_years
+    job_info["no_data_years"] = no_data_years
+    job_info["failed_years"] = failed_years
+
+    print(f"\nDatabase-skipped years: {database_skipped_years or 'None'}")
+    print(f"No-data years         : {no_data_years or 'None'}")
+    print(f"Failed years          : {failed_years or 'None'}")
 
     if not all_frames:
+        if database_skipped_years:
+            print(
+                "No new candles to upload. Existing database years were "
+                "skipped and no additional valid Dhan data was returned."
+            )
+            return pd.DataFrame(
+                columns=["Date", "Open", "High", "Low", "Close", "Volume"]
+            ), job_info
+
         raise RuntimeError(
             f"No valid OHLC data found for {instrument['ticker']} "
             f"({start} to {end}) across any requested year."
@@ -1992,10 +2043,24 @@ def download_once(
                     )
 
                 if frame.empty:
+                    if job_info.get("database_skipped_years"):
+                        print(
+                            "\nNo new data downloaded. Existing years "
+                            "were already present in PostgreSQL; upload skipped."
+                        )
+                        successful.append({
+                            "ticker": instrument["ticker"],
+                            "timeframe": label,
+                            "count": 0,
+                            "csv": "",
+                            "failed_batches": index_failed,
+                            "database_skipped_years": len(
+                                job_info["database_skipped_years"]
+                            ),
+                        })
+                        continue
 
-                    raise RuntimeError(
-                        "No data returned."
-                    )
+                    raise RuntimeError("No data returned.")
 
                 csv_path = save_csv(
                     frame,
@@ -2086,6 +2151,12 @@ def download_once(
             f"{item['timeframe']:12} "
             f"{item['count']:12,} candles"
         )
+
+        if item.get("database_skipped_years"):
+            print(
+                f"         PostgreSQL-existing years skipped: "
+                f"{item['database_skipped_years']}"
+            )
 
         if item["failed_batches"]:
 
