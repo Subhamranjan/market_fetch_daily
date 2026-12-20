@@ -204,6 +204,117 @@ def _post(url, body):
 
     raise DhanError("Dhan API retry limit exceeded.")
 
+# ============================================================
+# DHAN INSTRUMENT MASTER
+# ============================================================
+
+MASTER_URL = "https://images.dhan.co/api-data/api-scrip-master.csv"
+
+MASTER_CACHE_FILE = os.path.join(
+    BASE_DIR,
+    "dhan_instrument_master.csv"
+)
+
+_MASTER_CACHE = None
+
+
+def load_master(force_refresh=False):
+
+    global _MASTER_CACHE
+
+    if _MASTER_CACHE is not None and not force_refresh:
+        return _MASTER_CACHE.copy()
+
+    try:
+
+        # Use locally cached master if available.
+        if (
+            os.path.exists(MASTER_CACHE_FILE)
+            and not force_refresh
+        ):
+
+            master = pd.read_csv(
+                MASTER_CACHE_FILE,
+                low_memory=False
+            )
+
+        else:
+
+            print("\nDownloading Dhan instrument master...")
+
+            response = requests.get(
+                MASTER_URL,
+                timeout=60
+            )
+
+            response.raise_for_status()
+
+            from io import StringIO
+
+            master = pd.read_csv(
+                StringIO(response.text),
+                low_memory=False
+            )
+
+            master.to_csv(
+                MASTER_CACHE_FILE,
+                index=False
+            )
+
+        required_columns = [
+            "SEM_EXM_EXCH_ID",
+            "SEM_SEGMENT",
+            "SEM_SMST_SECURITY_ID",
+            "SEM_INSTRUMENT_NAME",
+            "SEM_TRADING_SYMBOL",
+            "SEM_CUSTOM_SYMBOL",
+        ]
+
+        missing = [
+            col for col in required_columns
+            if col not in master.columns
+        ]
+
+        if missing:
+            raise DhanError(
+                f"Instrument master missing columns: {missing}"
+            )
+
+        # Normalize text columns.
+        for col in [
+            "SEM_EXM_EXCH_ID",
+            "SEM_SEGMENT",
+            "SEM_INSTRUMENT_NAME",
+            "SEM_TRADING_SYMBOL",
+            "SEM_CUSTOM_SYMBOL",
+        ]:
+            master[col] = (
+                master[col]
+                .fillna("")
+                .astype(str)
+                .str.strip()
+            )
+
+        master["SEM_SMST_SECURITY_ID"] = (
+            master["SEM_SMST_SECURITY_ID"]
+            .astype(str)
+            .str.replace(r"\.0$", "", regex=True)
+        )
+
+        _MASTER_CACHE = master
+
+        print(
+            f"Loaded {len(master):,} instruments "
+            f"from Dhan instrument master."
+        )
+
+        return master.copy()
+
+    except Exception as exc:
+
+        raise DhanError(
+            f"Failed to load Dhan instrument master: {exc}"
+        ) from exc
 
 # ============================================================
 # SECURITY ID LOOKUP
@@ -211,16 +322,59 @@ def _post(url, body):
 
 def security_id(symbol, exchange="NSE"):
 
-    from dhan_instruments import get_security_id
+    master = load_master()
 
-    sid = get_security_id(symbol, exchange)
+    symbol = str(symbol).strip().upper()
+    exchange = str(exchange).strip().upper()
 
-    if not sid:
+    exchange_rows = master[
+        master["SEM_EXM_EXCH_ID"].str.upper() == exchange
+    ]
+
+    if exchange == "NSE":
+        exchange_rows = exchange_rows[
+            exchange_rows["SEM_SEGMENT"].isin(["E", "I"])
+        ]
+
+    elif exchange == "BSE":
+        exchange_rows = exchange_rows[
+            exchange_rows["SEM_SEGMENT"] == "E"
+        ]
+
+    elif exchange == "MCX":
+        exchange_rows = exchange_rows[
+            exchange_rows["SEM_SEGMENT"] == "M"
+        ]
+
+    matches = exchange_rows[
+        (
+            exchange_rows["SEM_TRADING_SYMBOL"].str.upper()
+            == symbol
+        )
+        |
+        (
+            exchange_rows["SEM_CUSTOM_SYMBOL"].str.upper()
+            == symbol
+        )
+    ]
+
+    if matches.empty:
+
         raise DhanError(
             f"Security ID not found: {symbol} ({exchange})"
         )
 
-    return str(sid)
+    if len(matches) > 1:
+
+        raise DhanError(
+            f"Multiple instruments found for "
+            f"{symbol} ({exchange}). "
+            f"Use an exact trading symbol."
+        )
+
+    return str(
+        matches.iloc[0]["SEM_SMST_SECURITY_ID"]
+    )
 
 
 # ============================================================
