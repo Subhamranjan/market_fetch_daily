@@ -311,32 +311,100 @@ def choose_commodity():
 
 def make_candle_frame(df, interval, include_oi=False):
     if df is None or df.empty:
-        raise RuntimeError("Dhan returned no candles for the selected instrument/date range.")
+        raise RuntimeError(
+            "Dhan returned no candles for the selected instrument/date range."
+        )
 
-    if interval == "1d":
-        if "date" in df.columns:
-            dates = df["date"].astype(str)
-        else:
-            dates = pd.to_datetime(df["ts"]).dt.strftime("%Y-%m-%d")
+    # --------------------------------
+    # FIND TIMESTAMP COLUMN
+    # --------------------------------
+    timestamp_candidates = [
+        "ts",
+        "timestamp",
+        "datetime",
+        "date_time",
+        "time",
+        "date",
+    ]
+
+    timestamp_col = next(
+        (
+            col for col in timestamp_candidates
+            if col in df.columns
+        ),
+        None
+    )
+
+    if timestamp_col is not None:
+        timestamps = pd.to_datetime(
+            df[timestamp_col],
+            errors="coerce"
+        )
+
+    elif isinstance(df.index, pd.DatetimeIndex):
+        timestamps = pd.Series(
+            pd.to_datetime(df.index),
+            index=df.index
+        )
+
     else:
-        dates = pd.to_datetime(df["ts"]).dt.strftime("%Y-%m-%d %H:%M:%S")
+        raise RuntimeError(
+            "Dhan response has no recognized timestamp column. "
+            f"Available columns: {list(df.columns)}"
+        )
+
+    if timestamps.isna().all():
+        raise RuntimeError(
+            f"Could not parse timestamp column: {timestamp_col}"
+        )
+
+    # --------------------------------
+    # FORMAT DATE
+    # --------------------------------
+    if interval == "1d":
+        dates = timestamps.dt.strftime("%Y-%m-%d")
+    else:
+        dates = timestamps.dt.strftime("%Y-%m-%d %H:%M:%S")
+
+    # --------------------------------
+    # VALIDATE OHLC COLUMNS
+    # --------------------------------
+    required = ["open", "high", "low", "close", "volume"]
+
+    missing = [col for col in required if col not in df.columns]
+
+    if missing:
+        raise RuntimeError(
+            f"Dhan response missing columns: {missing}. "
+            f"Available columns: {list(df.columns)}"
+        )
 
     output = pd.DataFrame({
-        "Date": dates,
-        "Open": pd.to_numeric(df["open"], errors="coerce"),
-        "High": pd.to_numeric(df["high"], errors="coerce"),
-        "Low": pd.to_numeric(df["low"], errors="coerce"),
-        "Close": pd.to_numeric(df["close"], errors="coerce"),
-        "Volume": pd.to_numeric(df["volume"], errors="coerce").fillna(0).astype("int64"),
+        "Date": dates.to_numpy(),
+        "Open": pd.to_numeric(df["open"], errors="coerce").to_numpy(),
+        "High": pd.to_numeric(df["high"], errors="coerce").to_numpy(),
+        "Low": pd.to_numeric(df["low"], errors="coerce").to_numpy(),
+        "Close": pd.to_numeric(df["close"], errors="coerce").to_numpy(),
+        "Volume": pd.to_numeric(
+            df["volume"], errors="coerce"
+        ).fillna(0).astype("int64").to_numpy(),
     })
 
     if include_oi and "open_interest" in df.columns:
         output["Open Interest"] = (
             pd.to_numeric(df["open_interest"], errors="coerce")
-            .fillna(0).astype("int64")
+            .fillna(0)
+            .astype("int64")
+            .to_numpy()
         )
 
-    output = output.dropna(subset=["Open", "High", "Low", "Close"])
+    output = output.dropna(
+        subset=["Date", "Open", "High", "Low", "Close"]
+    )
+
+    if output.empty:
+        raise RuntimeError("No valid OHLC candles after validation.")
+
     return output.reset_index(drop=True)
 
 
