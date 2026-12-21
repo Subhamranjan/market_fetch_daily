@@ -205,49 +205,101 @@ def find_on_other_exchange(instrument, new_exchange):
 
 
 def index_options():
-    df = get_master_frame()
-    required = {"SEM_SEGMENT", "SEM_SMST_SECURITY_ID"}
-    missing = required - set(df.columns)
+    df = get_master_frame("NSE")
+
+    required = [
+        "SEM_EXM_EXCH_ID",
+        "SEM_SEGMENT",
+        "SEM_SMST_SECURITY_ID",
+        "SEM_TRADING_SYMBOL",
+    ]
+
+    missing = [col for col in required if col not in df.columns]
     if missing:
-        raise RuntimeError("Dhan master missing columns: " + ", ".join(sorted(missing)))
+        raise RuntimeError(f"Missing Dhan master columns: {missing}")
 
-    rows = df[df["SEM_SEGMENT"].astype(str).str.upper() == "I"].copy()
-    name_columns = [
-        col for col in ("SEM_CUSTOM_SYMBOL", "SEM_TRADING_SYMBOL", "SM_SYMBOL_NAME")
-        if col in rows.columns
-    ]
-    if not name_columns:
-        raise RuntimeError("No index-name column found in Dhan instrument master.")
+    # Only NSE indices
+    df = df[
+        (df["SEM_EXM_EXCH_ID"].astype(str).str.upper() == "NSE")
+        & (df["SEM_SEGMENT"].astype(str).str.upper() == "I")
+    ].copy()
 
-    rows["index_name"] = ""
-    for col in name_columns:
-        values = rows[col].fillna("").astype(str).str.strip()
-        rows.loc[rows["index_name"].eq(""), "index_name"] = values
+    def get_text(row, column):
+        if column not in row.index:
+            return ""
 
-    rows["security_id"] = rows["SEM_SMST_SECURITY_ID"].astype(str).str.split(".").str[0]
-    rows = rows[
-        rows["index_name"].ne("")
-        & ~rows["index_name"].str.lower().eq("nan")
-        & rows["security_id"].ne("")
-    ]
-    return rows.drop_duplicates("security_id").sort_values("index_name")
+        value = str(row[column]).strip()
+
+        if value.lower() in ("", "nan", "none"):
+            return ""
+
+        return value
+
+    options = []
+
+    for _, row in df.iterrows():
+        provider_symbol = get_text(row, "SEM_TRADING_SYMBOL")
+        custom_symbol = get_text(row, "SEM_CUSTOM_SYMBOL")
+        instrument_name = get_text(row, "SM_SYMBOL_NAME")
+
+        display_name = (
+            instrument_name
+            or custom_symbol
+            or provider_symbol
+        )
+
+        security_id = get_text(row, "SEM_SMST_SECURITY_ID")
+
+        if not provider_symbol or not security_id:
+            continue
+
+        options.append({
+            "ticker": provider_symbol,
+            "name": display_name,
+            "provider_symbol": provider_symbol,
+            "security_id": security_id,
+        })
+
+    # Remove duplicate instruments
+    unique = {}
+    for item in options:
+        unique[item["security_id"]] = item
+
+    return sorted(
+        unique.values(),
+        key=lambda x: x["name"].upper()
+    )
 
 
 def choose_index():
     print("\nLoading available index names from Dhan instrument master...")
+
     rows = index_options()
+
     if rows.empty:
         raise RuntimeError("No index instruments found in Dhan's instrument master.")
 
     while True:
-        query = input("\nSearch index name (e.g. Nifty, Bank Nifty, Sensex) [q to quit]: ").strip()
+        query = input(
+            "\nSearch index name (e.g. Nifty, Bank Nifty, Sensex) [q to quit]: "
+        ).strip()
+
         if query.lower() in ("q", "quit"):
             raise QuitSession
+
         if not query:
             print("Enter an index name.")
             continue
+
+        # Search by display name or Dhan trading symbol
         matches = rows[
-            rows["index_name"].str.contains(query, case=False, na=False, regex=False)
+            rows["index_name"].str.contains(
+                query, case=False, na=False, regex=False
+            )
+            |
+            rows["trading_symbol"].str.contains(
+                query, case=False, na=False, regex=False
+            )
         ].head(30)
 
         if matches.empty:
@@ -255,19 +307,29 @@ def choose_index():
             continue
 
         print("\nMatching indices:")
+
         for i, row in enumerate(matches.itertuples(), 1):
-            print(f"  {i:2}. {row.index_name}")
+            print(
+                f"  {i:2}. {row.index_name} "
+                f"[{row.trading_symbol}] "
+                f"(ID: {row.security_id})"
+            )
 
         selected = ask("Select number, or press Enter to search again")
+
         if not selected:
             continue
+
         if selected.isdigit() and 1 <= int(selected) <= len(matches):
             row = matches.iloc[int(selected) - 1]
+
             return {
-                "ticker": row["index_name"],
+                "ticker": row["trading_symbol"],
                 "name": row["index_name"],
-                "provider_symbol": row["security_id"],
+                "provider_symbol": row["trading_symbol"],
+                "security_id": row["security_id"],
             }
+
         print("Invalid selection.")
 
 
@@ -314,15 +376,50 @@ def choose_commodity():
 
 def make_candle_frame(df, interval, include_oi=False):
     if df is None or df.empty:
-        raise RuntimeError("Dhan returned no candles for the selected instrument/date range.")
+        raise RuntimeError(
+            "Dhan returned no candles for the selected instrument/date range."
+        )
+
+    df = df.copy()
+    df.columns = [str(col).strip().lower() for col in df.columns]
+
+    # Dhan loader uses 'datetime', not 'ts'.
+    timestamp_col = next(
+        (
+            col for col in ("datetime", "ts", "timestamp", "date")
+            if col in df.columns
+        ),
+        None
+    )
+
+    if timestamp_col is None:
+        raise RuntimeError(
+            f"Timestamp column missing. Available columns: {list(df.columns)}"
+        )
+
+    timestamps = pd.to_datetime(
+        df[timestamp_col],
+        errors="coerce"
+    )
 
     if interval == "1d":
-        if "date" in df.columns:
-            dates = df["date"].astype(str)
-        else:
-            dates = pd.to_datetime(df["ts"]).dt.strftime("%Y-%m-%d")
+        dates = timestamps.dt.strftime("%Y-%m-%d")
     else:
-        dates = pd.to_datetime(df["ts"]).dt.strftime("%Y-%m-%d %H:%M:%S")
+        dates = timestamps.dt.strftime("%Y-%m-%d %H:%M:%S")
+
+    required = ["open", "high", "low", "close"]
+    missing = [col for col in required if col not in df.columns]
+
+    if missing:
+        raise RuntimeError(
+            f"Missing OHLC columns: {missing}"
+        )
+
+    volume = (
+        pd.to_numeric(df["volume"], errors="coerce").fillna(0)
+        if "volume" in df.columns
+        else pd.Series(0, index=df.index)
+    )
 
     output = pd.DataFrame({
         "Date": dates,
@@ -330,7 +427,7 @@ def make_candle_frame(df, interval, include_oi=False):
         "High": pd.to_numeric(df["high"], errors="coerce"),
         "Low": pd.to_numeric(df["low"], errors="coerce"),
         "Close": pd.to_numeric(df["close"], errors="coerce"),
-        "Volume": pd.to_numeric(df["volume"], errors="coerce").fillna(0).astype("int64"),
+        "Volume": volume.astype("int64"),
     })
 
     if include_oi and "open_interest" in df.columns:
@@ -339,7 +436,10 @@ def make_candle_frame(df, interval, include_oi=False):
             .fillna(0).astype("int64")
         )
 
-    output = output.dropna(subset=["Open", "High", "Low", "Close"])
+    output = output.dropna(
+        subset=["Date", "Open", "High", "Low", "Close"]
+    )
+
     return output.reset_index(drop=True)
 
 
