@@ -381,7 +381,17 @@ def make_candle_frame(df, interval, include_oi=False):
         )
 
     output = output.dropna(subset=["Open", "High", "Low", "Close"])
-    return output.drop_duplicates(subset=["Date"], keep="last").reset_index(drop=True)
+
+    # Intraday only: drop midnight (daily-bar) rows and rows with stray seconds
+    if interval != "1d":
+        ts = pd.to_datetime(output["Date"])
+        keep = (ts.dt.second == 0) & ~((ts.dt.hour == 0) & (ts.dt.minute == 0))
+        dropped = int((~keep).sum())
+        if dropped:
+            print(f"Filtered out {dropped} invalid intraday rows (00:00 or non-zero seconds).")
+        output = output[keep]
+
+    return output.reset_index(drop=True)
 
 
 def download_frame(kind, instrument, exchange, interval, start, end):
@@ -441,7 +451,6 @@ def frame_to_upload_job(frame, job_info):
     job["columns"] = list(frame.columns)
     job["rows"] = frame.astype(object).where(pd.notna(frame), None).values.tolist()
     return job
-
 
 def choose_instrument_batch():
     print("=" * 68)

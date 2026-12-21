@@ -70,6 +70,29 @@ function renderInventory(elementId, rows) {
     `).join("");
 }
 
+function renderInventory(elementId, rows) {
+    const tbody = document.getElementById(elementId);
+
+    if (!Array.isArray(rows) || rows.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="9" class="db-empty">No historical data available.</td></tr>`;
+        return;
+    }
+
+    tbody.innerHTML = rows.map((item, i) => `
+        <tr>
+            <td>${i + 1}</td>
+            <td>${esc(item.exchange_id)}</td>
+            <td>${esc(item.instrument)}</td>
+            <td>${formatInventoryCell(item.daily)}</td>
+            <td>${formatInventoryCell(item["60m"])}</td>
+            <td>${formatInventoryCell(item["25m"])}</td>
+            <td>${formatInventoryCell(item["15m"])}</td>
+            <td>${formatInventoryCell(item["5m"])}</td>
+            <td>${formatInventoryCell(item["1m"])}</td>
+        </tr>
+    `).join("");
+}
+
 // Stocks: one numbered group per stock, row "a" = NSE, row "b" = BSE.
 function renderStockInventory(elementId, rows) {
     const tbody = document.getElementById(elementId);
@@ -125,6 +148,38 @@ function renderStockInventory(elementId, rows) {
     });
 
     tbody.innerHTML = html;
+}
+
+function renderCommodityInventory(elementId, rows) {
+    const tbody = document.getElementById(elementId);
+
+    if (!Array.isArray(rows) || rows.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="11" class="db-empty">No commodity data available.</td></tr>`;
+        return;
+    }
+
+    let group = 0, sub = 0, last = null;
+
+    tbody.innerHTML = rows.map(item => {
+        if (item.commodity !== last) { group++; sub = 0; last = item.commodity; }
+        sub++;
+        const letter = sub <= 26 ? String.fromCharCode(96 + sub) : sub;
+
+        return `
+        <tr>
+            <td>${group}.${letter}</td>
+            <td>${esc(item.exchange_id)}</td>
+            <td>${esc(item.commodity)}</td>
+            <td>${esc(item.contract)}</td>
+            <td>${esc(item.expiry || "—")}</td>
+            <td>${formatInventoryCell(item.daily)}</td>
+            <td>${formatInventoryCell(item["60m"])}</td>
+            <td>${formatInventoryCell(item["25m"])}</td>
+            <td>${formatInventoryCell(item["15m"])}</td>
+            <td>${formatInventoryCell(item["5m"])}</td>
+            <td>${formatInventoryCell(item["1m"])}</td>
+        </tr>`;
+    }).join("");
 }
 
 // Commodities: Exchange ID, Commodity, Contract, Expiry, then the six timeframes.
