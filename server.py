@@ -1,3 +1,4 @@
+import re
 from psycopg2 import sql
 import csv, gzip, json, re, http.cookiejar, io, os, shutil, subprocess, tempfile, time
 import urllib.request, urllib.parse
@@ -240,9 +241,23 @@ def _number(v, required=False):
         return None
     return float(str(v).replace(",", "").strip())
 
-def _store_candles(cur, ticker, exchange, timeframe, columns, rows, kind="EQUITY", provider_symbol=None, instrument_name=None):
-    is_index = kind == "INDEX"
+def _store_candles(
+    cur,
+    ticker,
+    exchange,
+    timeframe,
+    columns,
+    rows,
+    kind="EQUITY",
+    provider_symbol=None,
+    instrument_name=None
+):
+    is_index = str(kind).upper() == "INDEX"
+    is_commodity = str(kind).upper() == "COMMODITY"
 
+    # --------------------------------------------------
+    # 1. SELECT CANDLE TABLE
+    # --------------------------------------------------
     if is_index:
         table = INDEX_TABLES.get(timeframe)
     else:
@@ -251,63 +266,167 @@ def _store_candles(cur, ticker, exchange, timeframe, columns, rows, kind="EQUITY
     if not table:
         raise ValueError(f"Unsupported timeframe: {timeframe}")
 
+    # --------------------------------------------------
+    # 2. RESOLVE EXCHANGE
+    # --------------------------------------------------
     exid = _ensure_exchange(cur, exchange)
 
+    # --------------------------------------------------
+    # 3. RESOLVE INSTRUMENT
+    # --------------------------------------------------
     if is_index:
-        # Match an existing index by ticker OR instrument name.
-        # This avoids creating duplicate index instruments.
-        search_key = re.sub(r"[^a-z0-9]", "", str(ticker).lower())
+
+        def normalize(value):
+            return re.sub(
+                r"[^a-z0-9]",
+                "",
+                str(value or "").lower()
+            )
+
+        ticker_key = normalize(ticker)
+        name_key = normalize(instrument_name)
+        provider_key = normalize(provider_symbol)
 
         cur.execute("""
-            SELECT id, ticker, instrument_name
+            SELECT
+                id,
+                ticker,
+                instrument_name,
+                provider_symbol
             FROM instruments
             WHERE exchange_id = %s
               AND instrument_type = 'INDEX'
+              AND is_active = TRUE
               AND (
-                  regexp_replace(lower(ticker), '[^a-z0-9]', '', 'g') = %s
-                  OR
-                  regexp_replace(lower(instrument_name), '[^a-z0-9]', '', 'g') = %s
+                    (
+                        %s <> ''
+                        AND regexp_replace(
+                            lower(COALESCE(ticker, '')),
+                            '[^a-z0-9]', '', 'g'
+                        ) = %s
+                    )
+                    OR
+                    (
+                        %s <> ''
+                        AND regexp_replace(
+                            lower(COALESCE(instrument_name, '')),
+                            '[^a-z0-9]', '', 'g'
+                        ) = %s
+                    )
+                    OR
+                    (
+                        %s <> ''
+                        AND regexp_replace(
+                            lower(COALESCE(provider_symbol, '')),
+                            '[^a-z0-9]', '', 'g'
+                        ) = %s
+                    )
               )
             ORDER BY id
-        """, (exid, search_key, search_key))
+        """, (
+            exid,
+            ticker_key, ticker_key,
+            name_key, name_key,
+            provider_key, provider_key
+        ))
 
         matches = cur.fetchall()
 
         if not matches:
             raise ValueError(
-                f"Index '{ticker}' was not found in instruments for {exchange}. "
-                "Check its ticker or instrument_name."
+                f"Index not found: "
+                f"ticker={ticker}, "
+                f"name={instrument_name}, "
+                f"provider_symbol={provider_symbol}, "
+                f"exchange={exchange}"
             )
 
         if len(matches) > 1:
             details = ", ".join(
-                f"id={r[0]} ticker={r[1]} name={r[2]}" for r in matches
+                f"id={r[0]} ticker={r[1]} "
+                f"name={r[2]} provider={r[3]}"
+                for r in matches
             )
+
             raise ValueError(
-                f"Index '{ticker}' matches multiple instruments: {details}"
+                f"Ambiguous index mapping for '{ticker}': {details}"
             )
 
         iid = matches[0][0]
 
-        cur.execute(
-            "INSERT INTO indices(instrument_id) VALUES (%s) "
-            "ON CONFLICT(instrument_id) DO NOTHING",
-            (iid,)
-        )
+        cur.execute("""
+            INSERT INTO indices (instrument_id)
+            VALUES (%s)
+            ON CONFLICT (instrument_id) DO NOTHING
+        """, (iid,))
 
     else:
-        # Keep the existing stock instrument behaviour.
+
+        # Existing stock and commodity instrument behaviour.
         iid = _instrument(
-            cur, exid, ticker, instrument_name or ticker, kind,
+            cur,
+            exid,
+            ticker,
+            instrument_name or ticker,
+            kind,
             provider_symbol or ticker
         )
 
-    date_i = _find_col(columns, "Date", "Index Date", "candle_time", "timestamp", "index_date")
-    oi = _find_col(columns, "Open", "open_index_value", "open_index_val", "EOD_OPEN_INDEX_VAL")
-    hi = _find_col(columns, "High", "high_index_value", "high_index_val", "EOD_HIGH_INDEX_VAL")
-    lo = _find_col(columns, "Low", "low_index_value", "low_index_val", "EOD_LOW_INDEX_VAL")
-    ci = _find_col(columns, "Close", "closing_index_value", "close_index_value", "close_index_val", "EOD_CLOSE_INDEX_VAL")
-    vi = _find_col(columns, "Volume", "Shares Traded", "shares_traded", "traded_qty", "HIT_TRADED_QTY")
+    # --------------------------------------------------
+    # 4. IDENTIFY CSV / CANDLE COLUMNS
+    # --------------------------------------------------
+    date_i = _find_col(
+        columns,
+        "Date",
+        "Index Date",
+        "candle_time",
+        "timestamp",
+        "index_date",
+        "datetime",
+        "ts"
+    )
+
+    oi = _find_col(
+        columns,
+        "Open",
+        "open_index_value",
+        "open_index_val",
+        "EOD_OPEN_INDEX_VAL"
+    )
+
+    hi = _find_col(
+        columns,
+        "High",
+        "high_index_value",
+        "high_index_val",
+        "EOD_HIGH_INDEX_VAL"
+    )
+
+    lo = _find_col(
+        columns,
+        "Low",
+        "low_index_value",
+        "low_index_val",
+        "EOD_LOW_INDEX_VAL"
+    )
+
+    ci = _find_col(
+        columns,
+        "Close",
+        "closing_index_value",
+        "close_index_value",
+        "close_index_val",
+        "EOD_CLOSE_INDEX_VAL"
+    )
+
+    vi = _find_col(
+        columns,
+        "Volume",
+        "Shares Traded",
+        "shares_traded",
+        "traded_qty",
+        "HIT_TRADED_QTY"
+    )
 
     if min(date_i, oi, hi, lo, ci) < 0:
         raise ValueError(
@@ -315,9 +434,20 @@ def _store_candles(cur, ticker, exchange, timeframe, columns, rows, kind="EQUITY
             f"columns; got {columns}"
         )
 
-    oi_col = _find_col(columns, "Open Interest", "open_interest", "oi")
+    # --------------------------------------------------
+    # 5. COMMODITY OPEN INTEREST
+    # --------------------------------------------------
+    oi_col = _find_col(
+        columns,
+        "Open Interest",
+        "open_interest",
+        "oi"
+    )
+
     store_open_interest = False
-    if kind == "COMMODITY" and oi_col >= 0:
+
+    if is_commodity and oi_col >= 0:
+
         cur.execute("""
             SELECT EXISTS (
                 SELECT 1
@@ -327,51 +457,91 @@ def _store_candles(cur, ticker, exchange, timeframe, columns, rows, kind="EQUITY
                   AND column_name = 'open_interest'
             )
         """, (table,))
+
         store_open_interest = bool(cur.fetchone()[0])
 
+    # --------------------------------------------------
+    # 6. PREPARE CANDLE DATA
+    # --------------------------------------------------
     prepared = []
 
     if is_index:
+
         turnover_i = _find_col(
-            columns, "Turnover (Rs Cr)", "Turnover (Rs. Cr.)", "turnover_rs_cr"
+            columns,
+            "Turnover (Rs Cr)",
+            "Turnover (Rs. Cr.)",
+            "turnover_rs_cr"
         )
+
         point_i = _find_col(
-            columns, "Points Change", "point_change", "EOD_POINT_CHANGE"
+            columns,
+            "Points Change",
+            "point_change",
+            "EOD_POINT_CHANGE"
         )
+
         change_i = _find_col(
-            columns, "Change %", "Change(%)", "change",
+            columns,
+            "Change %",
+            "Change(%)",
+            "change",
             "EOD_CHANGE_PERCENT"
         )
+
         pe_i = _find_col(columns, "P/E", "pe")
         pb_i = _find_col(columns, "P/B", "pb")
+
         yield_i = _find_col(
-            columns, "Div Yield", "div_yield", "Dividend Yield"
+            columns,
+            "Div Yield",
+            "div_yield",
+            "Dividend Yield"
         )
 
         def optional_int(value):
             if value is None or str(value).strip() in ("", "-"):
                 return None
-            return int(float(str(value).replace(",", "").strip()))
 
+            return int(
+                float(str(value).replace(",", "").strip())
+            )
+
+        # --------------------------------------------------
+        # PREPARE INDEX ROWS
+        # --------------------------------------------------
         for row in rows:
+
             rawdate = _get(row, date_i)
+
             if rawdate in (None, ""):
                 continue
 
             try:
-                stamp = _as_timestamp(rawdate, timeframe == "1d")
+                stamp = _as_timestamp(
+                    rawdate,
+                    timeframe == "1d"
+                )
+
             except ValueError:
+
                 if timeframe != "1d":
                     raise
 
                 d = datetime.strptime(
-                    str(rawdate).strip(), "%d-%b-%Y"
+                    str(rawdate).strip(),
+                    "%d-%b-%Y"
                 ).date()
 
                 stamp = datetime(
-                    d.year, d.month, d.day,
-                    9, 15,
-                    tzinfo=__import__("zoneinfo").ZoneInfo(IST_TZ)
+                    d.year,
+                    d.month,
+                    d.day,
+                    9,
+                    15,
+                    tzinfo=__import__(
+                        "zoneinfo"
+                    ).ZoneInfo(IST_TZ)
                 )
 
             prepared.append((
@@ -390,14 +560,18 @@ def _store_candles(cur, ticker, exchange, timeframe, columns, rows, kind="EQUITY
                 _number(_get(row, yield_i)) if yield_i >= 0 else None,
             ))
 
-        # Calculate missing point change and percentage.
-        # Sort first so calculations work across the complete CSV,
-        # including when data arrives in multiple API chunks.
+        # --------------------------------------------------
+        # SORT INDEX DATA
+        # --------------------------------------------------
         prepared.sort(key=lambda r: r[1])
 
+        # --------------------------------------------------
+        # GET PREVIOUS CLOSE
+        # --------------------------------------------------
         previous_close = None
 
         if prepared:
+
             cur.execute(
                 f"""
                 SELECT close
@@ -411,19 +585,28 @@ def _store_candles(cur, ticker, exchange, timeframe, columns, rows, kind="EQUITY
             )
 
             previous_row = cur.fetchone()
+
             if previous_row:
                 previous_close = float(previous_row[0])
 
+        # --------------------------------------------------
+        # CALCULATE POINT CHANGE AND CHANGE %
+        # --------------------------------------------------
         calculated = []
 
         for r in prepared:
+
             close = r[5]
             point_change = r[7]
             change_pct = r[8]
 
             if previous_close is not None and previous_close != 0:
+
                 calculated_point = close - previous_close
-                calculated_pct = (calculated_point / previous_close) * 100
+
+                calculated_pct = (
+                    calculated_point / previous_close
+                ) * 100
 
                 if point_change is None:
                     point_change = calculated_point
@@ -434,7 +617,7 @@ def _store_candles(cur, ticker, exchange, timeframe, columns, rows, kind="EQUITY
             calculated.append(
                 r[:7] + (
                     point_change,
-                    change_pct,
+                    change_pct
                 ) + r[9:]
             )
 
@@ -442,17 +625,23 @@ def _store_candles(cur, ticker, exchange, timeframe, columns, rows, kind="EQUITY
 
         prepared = calculated
 
-        # Insert in manageable batches.
-        # RETURNING (xmax = 0) counts genuinely new rows, while
-        # existing rows with NULL change values are backfilled.
+        # --------------------------------------------------
+        # INSERT INDEX CANDLES
+        # --------------------------------------------------
         inserted = 0
         batch_size = 1000
 
         for offset in range(0, len(prepared), batch_size):
-            batch = prepared[offset:offset + batch_size]
+
+            batch = prepared[
+                offset:offset + batch_size
+            ]
 
             if timeframe == "1d":
-                result = execute_values(cur, """
+
+                result = execute_values(
+                    cur,
+                    """
                     INSERT INTO indices_daily AS existing (
                         instrument_id,
                         candle_time,
@@ -469,23 +658,35 @@ def _store_candles(cur, ticker, exchange, timeframe, columns, rows, kind="EQUITY
                         div_yield
                     )
                     VALUES %s
+
                     ON CONFLICT (instrument_id, candle_time)
                     DO UPDATE SET
+
                         point_change = COALESCE(
                             existing.point_change,
                             EXCLUDED.point_change
                         ),
+
                         change = COALESCE(
                             existing.change,
                             EXCLUDED.change
                         )
+
                     WHERE existing.point_change IS NULL
                        OR existing.change IS NULL
+
                     RETURNING (xmax = 0) AS was_inserted
-                """, batch, page_size=batch_size, fetch=True)
+                    """,
+                    batch,
+                    page_size=batch_size,
+                    fetch=True
+                )
 
             else:
-                result = execute_values(cur, f"""
+
+                result = execute_values(
+                    cur,
+                    f"""
                     INSERT INTO "{table}" AS existing (
                         instrument_id,
                         candle_time,
@@ -498,34 +699,53 @@ def _store_candles(cur, ticker, exchange, timeframe, columns, rows, kind="EQUITY
                         change
                     )
                     VALUES %s
+
                     ON CONFLICT (instrument_id, candle_time)
                     DO UPDATE SET
+
                         point_change = COALESCE(
                             existing.point_change,
                             EXCLUDED.point_change
                         ),
+
                         change = COALESCE(
                             existing.change,
                             EXCLUDED.change
                         )
+
                     WHERE existing.point_change IS NULL
                        OR existing.change IS NULL
+
                     RETURNING (xmax = 0) AS was_inserted
-                """, [r[:9] for r in batch],
-                    page_size=batch_size, fetch=True)
+                    """,
+                    [r[:9] for r in batch],
+                    page_size=batch_size,
+                    fetch=True
+                )
 
-            inserted += sum(1 for row in result if row[0])
+            inserted += sum(
+                1 for row in result if row[0]
+            )
 
+    # --------------------------------------------------
+    # 7. STOCK AND COMMODITY CANDLE PROCESSING
+    # --------------------------------------------------
     else:
-        # Existing stock candle handling.
+
         prepared = []
 
         for row in rows:
+
             rawdate = _get(row, date_i)
+
             if rawdate in (None, ""):
                 continue
 
-            stamp = _as_timestamp(rawdate, timeframe == "1d")
+            stamp = _as_timestamp(
+                rawdate,
+                timeframe == "1d"
+            )
+
             candle = (
                 iid,
                 stamp,
@@ -533,22 +753,34 @@ def _store_candles(cur, ticker, exchange, timeframe, columns, rows, kind="EQUITY
                 _number(_get(row, hi), True),
                 _number(_get(row, lo), True),
                 _number(_get(row, ci), True),
-                int(float(_get(row, vi) or 0)) if vi >= 0 else None
+                int(float(_get(row, vi) or 0))
+                if vi >= 0 else None
             )
 
             if store_open_interest:
+
                 candle += (
                     int(float(_get(row, oi_col) or 0)),
                 )
 
             prepared.append(candle)
 
+        # --------------------------------------------------
+        # CREATE MONTHLY PARTITIONS
+        # --------------------------------------------------
         for _, stamp, *_ in prepared:
             _ensure_partition(cur, table, stamp)
 
+        # --------------------------------------------------
+        # INSERT STOCK / COMMODITY CANDLES
+        # --------------------------------------------------
         if prepared:
+
             if store_open_interest:
-                execute_values(cur, f"""
+
+                execute_values(
+                    cur,
+                    f"""
                     INSERT INTO "{table}" (
                         instrument_id,
                         candle_time,
@@ -560,11 +792,19 @@ def _store_candles(cur, ticker, exchange, timeframe, columns, rows, kind="EQUITY
                         open_interest
                     )
                     VALUES %s
-                    ON CONFLICT (instrument_id, candle_time) DO NOTHING
-                """, prepared, page_size=1000)
+
+                    ON CONFLICT (instrument_id, candle_time)
+                    DO NOTHING
+                    """,
+                    prepared,
+                    page_size=1000
+                )
 
             else:
-                execute_values(cur, f"""
+
+                execute_values(
+                    cur,
+                    f"""
                     INSERT INTO "{table}" (
                         instrument_id,
                         candle_time,
@@ -575,21 +815,39 @@ def _store_candles(cur, ticker, exchange, timeframe, columns, rows, kind="EQUITY
                         volume
                     )
                     VALUES %s
-                    ON CONFLICT (instrument_id, candle_time) DO NOTHING
-                """, prepared, page_size=1000)
+
+                    ON CONFLICT (instrument_id, candle_time)
+                    DO NOTHING
+                    """,
+                    prepared,
+                    page_size=1000
+                )
 
             inserted = max(cur.rowcount, 0)
 
         else:
             inserted = 0
 
+    # --------------------------------------------------
+    # 8. LOG DATA INGESTION
+    # --------------------------------------------------
     cur.execute("""
         INSERT INTO data_ingestion_runs (
-            instrument_id, provider, timeframe,
-            data_start_time, data_end_time, completed_at,
-            status, rows_received, rows_inserted, metadata
+            instrument_id,
+            provider,
+            timeframe,
+            data_start_time,
+            data_end_time,
+            completed_at,
+            status,
+            rows_received,
+            rows_inserted,
+            metadata
         )
-        VALUES (%s,%s,%s,%s,%s,NOW(),'SUCCESS',%s,%s,%s::jsonb)
+        VALUES (
+            %s, %s, %s, %s, %s,
+            NOW(), 'SUCCESS', %s, %s, %s::jsonb
+        )
     """, (
         iid,
         "NSE" if is_index else "Dhan",
@@ -601,11 +859,18 @@ def _store_candles(cur, ticker, exchange, timeframe, columns, rows, kind="EQUITY
         json.dumps({
             "exchange": exchange,
             "ticker": ticker,
+            "provider_symbol": provider_symbol,
+            "instrument_name": instrument_name,
             "table": table,
-            "open_interest_stored": store_open_interest if kind == "COMMODITY" else False
+            "open_interest_stored": (
+                store_open_interest if is_commodity else False
+            )
         })
     ))
 
+    # --------------------------------------------------
+    # 9. RETURN RESULTS
+    # --------------------------------------------------
     return len(prepared), inserted
 
 def upload_jobs(jobs):
