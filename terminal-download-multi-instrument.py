@@ -265,10 +265,9 @@ def index_options():
     for item in options:
         unique[item["security_id"]] = item
 
-    return sorted(
-        unique.values(),
-        key=lambda x: x["name"].upper()
-    )
+    return pd.DataFrame(
+      sorted(unique.values(), key=lambda x: x["name"].upper())
+    ).rename(columns={"name": "index_name", "provider_symbol": "trading_symbol", })
 
 
 def choose_index():
