@@ -1662,6 +1662,7 @@ def get_historical_inventory(cur):
                 SELECT
                     i.id,
                     i.exchange_id,
+                    e.exchange_code,
                     i.ticker,
                     COALESCE(i.instrument_name, i.ticker) AS instrument,
                     COUNT(*) AS total_rows,
@@ -1673,11 +1674,15 @@ def get_historical_inventory(cur):
                 JOIN instruments i
                     ON i.id = h.instrument_id
 
+                JOIN exchanges e
+                    ON e.id = i.exchange_id
+
                 WHERE i.instrument_type = %s
 
                 GROUP BY
                     i.id,
                     i.exchange_id,
+                    e.exchange_code,
                     i.ticker,
                     i.instrument_name
 
@@ -1691,6 +1696,7 @@ def get_historical_inventory(cur):
             for (
                 instrument_id,
                 exchange_id,
+                exchange_code,
                 ticker,
                 instrument_name,
                 total_rows,
@@ -1707,6 +1713,7 @@ def get_historical_inventory(cur):
                     item = {
                         "id": instrument_id,
                         "exchange_id": exchange_id,
+                        "exchange": exchange_code,
                         "instrument": instrument_name
                     }
 

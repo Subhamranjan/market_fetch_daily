@@ -70,6 +70,87 @@ function renderInventory(elementId, rows) {
     `).join("");
 }
 
+// Stocks: one numbered group per stock, row "a" = NSE, row "b" = BSE.
+function renderStockInventory(elementId, rows) {
+    const tbody = document.getElementById(elementId);
+
+    if (!Array.isArray(rows) || rows.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="9" class="db-empty">No historical data available.</td></tr>`;
+        return;
+    }
+
+    // Group NSE and BSE rows of the same stock by normalised name.
+    const groups = new Map();
+    for (const item of rows) {
+        const key = String(item.instrument || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+        if (!groups.has(key)) {
+            groups.set(key, { name: item.instrument, NSE: null, BSE: null });
+        }
+        const exchange = String(item.exchange || "").toUpperCase();
+        if (exchange === "NSE" || exchange === "BSE") {
+            groups.get(key)[exchange] = item;
+        }
+    }
+
+    const sorted = [...groups.values()]
+        .sort((a, b) => String(a.name).localeCompare(String(b.name)));
+
+    const cells = item => ["daily", "60m", "25m", "15m", "5m", "1m"]
+        .map(tf => `<td>${formatInventoryCell(item[tf])}</td>`).join("");
+
+    let html = "";
+    sorted.forEach((group, index) => {
+        const no = index + 1;
+        for (const [exchange, suffix] of [["NSE", "a"], ["BSE", "b"]]) {
+            const item = group[exchange];
+            if (item) {
+                html += `
+                    <tr>
+                        <td>${no}.${suffix}</td>
+                        <td>${exchange}</td>
+                        <td>${esc(item.instrument)}</td>
+                        ${cells(item)}
+                    </tr>`;
+            } else {
+                // Not downloaded yet for this exchange: show a dimmed placeholder row.
+                html += `
+                    <tr style="opacity:0.45">
+                        <td>${no}.${suffix}</td>
+                        <td>${exchange}</td>
+                        <td>${esc(group.name)}</td>
+                        <td colspan="6"><span class="zero-value">not downloaded</span></td>
+                    </tr>`;
+            }
+        }
+    });
+
+    tbody.innerHTML = html;
+}
+
+// Commodities: Exchange ID, Commodity, Contract, Expiry, then the six timeframes.
+function renderCommodityInventory(elementId, rows) {
+    const tbody = document.getElementById(elementId);
+
+    if (!Array.isArray(rows) || rows.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="10" class="db-empty">No commodity data available.</td></tr>`;
+        return;
+    }
+
+    tbody.innerHTML = rows.map(item => `
+        <tr>
+            <td>${esc(item.exchange_id)}</td>
+            <td>${esc(item.commodity)}</td>
+            <td>${esc(item.contract)}</td>
+            <td>${esc(item.expiry || "—")}</td>
+            <td>${formatInventoryCell(item.daily)}</td>
+            <td>${formatInventoryCell(item["60m"])}</td>
+            <td>${formatInventoryCell(item["25m"])}</td>
+            <td>${formatInventoryCell(item["15m"])}</td>
+            <td>${formatInventoryCell(item["5m"])}</td>
+            <td>${formatInventoryCell(item["1m"])}</td>
+        </tr>
+    `).join("");
+}
 
 async function loadDatabaseStats() {
 
@@ -84,6 +165,9 @@ async function loadDatabaseStats() {
             <td colspan="5">Loading...</td>
         </tr>
     `;
+
+    document.getElementById("db-commodity-inventory").innerHTML =
+        `<tr><td colspan="10">Loading commodity inventory...</td></tr>`;
 
     try {
 
@@ -114,15 +198,9 @@ async function loadDatabaseStats() {
 
         const inventory = data.historical_inventory || {};
 
-        renderInventory(
-            "db-index-inventory",
-            inventory.indices || []
-        );
-
-        renderInventory(
-            "db-stock-inventory",
-            inventory.stocks || []
-        );
+        renderInventory("db-index-inventory", inventory.indices || []);
+        renderStockInventory("db-stock-inventory", inventory.stocks || []);
+        renderCommodityInventory("db-commodity-inventory", inventory.commodities || []);
 
         // --------------------------------
         // DATABASE STORAGE MONITOR
