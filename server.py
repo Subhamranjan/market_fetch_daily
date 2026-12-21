@@ -227,9 +227,20 @@ def _ensure_partition(cur, table, stamp):
                     FOR VALUES FROM ('{month_start.isoformat()}') TO ('{next_month.isoformat()}')""")
 
 def _find_col(columns, *names):
-    lookup = {_norm(c): i for i,c in enumerate(columns)}
+    """Resolve source columns despite punctuation, BOM, or whitespace differences."""
+    def key(value):
+        # Compare alphanumeric characters only. This makes e.g.
+        # 'Turnover (Rs. Cr.)' and 'Turnover (Rs Cr)' equivalent.
+        return re.sub(r"[^a-z0-9]", "", str(value or "").replace("\ufeff", "").strip().lower())
+
+    lookup = {}
+    for i, column in enumerate(columns or []):
+        lookup.setdefault(key(column), i)
+
     for name in names:
-        if _norm(name) in lookup: return lookup[_norm(name)]
+        idx = lookup.get(key(name))
+        if idx is not None:
+            return idx
     return -1
 
 def _get(row, i):
@@ -661,49 +672,22 @@ def _store_candles(
 
                     ON CONFLICT (instrument_id, candle_time)
                     DO UPDATE SET
-                        shares_traded = COALESCE(
-                            existing.shares_traded,
-                            EXCLUDED.shares_traded
-                        ),
-                        point_change = COALESCE(
-                            existing.point_change,
-                            EXCLUDED.point_change
-                        ),
-                        change = COALESCE(
-                            existing.change,
-                            EXCLUDED.change
-                        ),
-                        turnover_rs_cr = COALESCE(
-                            existing.turnover_rs_cr,
-                            EXCLUDED.turnover_rs_cr
-                        ),
-                        p_e = COALESCE(
-                            existing.p_e,
-                            EXCLUDED.p_e
-                        ),
-                        p_b = COALESCE(
-                            existing.p_b,
-                            EXCLUDED.p_b
-                        ),
-                        div_yield = COALESCE(
-                            existing.div_yield,
-                            EXCLUDED.div_yield
-                        )
-                    WHERE
-                        (existing.shares_traded IS NULL
-                            AND EXCLUDED.shares_traded IS NOT NULL)
-                        OR (existing.point_change IS NULL
-                            AND EXCLUDED.point_change IS NOT NULL)
-                        OR (existing.change IS NULL
-                            AND EXCLUDED.change IS NOT NULL)
-                        OR (existing.turnover_rs_cr IS NULL
-                            AND EXCLUDED.turnover_rs_cr IS NOT NULL)
-                        OR (existing.p_e IS NULL
-                            AND EXCLUDED.p_e IS NOT NULL)
-                        OR (existing.p_b IS NULL
-                            AND EXCLUDED.p_b IS NOT NULL)
-                        OR (existing.div_yield IS NULL
-                            AND EXCLUDED.div_yield IS NOT NULL)
+                        shares_traded = COALESCE(existing.shares_traded, EXCLUDED.shares_traded),
+                        point_change = COALESCE(existing.point_change, EXCLUDED.point_change),
+                        change = COALESCE(existing.change, EXCLUDED.change),
+                        turnover_rs_cr = COALESCE(existing.turnover_rs_cr, EXCLUDED.turnover_rs_cr),
+                        p_e = COALESCE(existing.p_e, EXCLUDED.p_e),
+                        p_b = COALESCE(existing.p_b, EXCLUDED.p_b),
+                        div_yield = COALESCE(existing.div_yield, EXCLUDED.div_yield)
+
+                    WHERE (existing.shares_traded IS NULL AND EXCLUDED.shares_traded IS NOT NULL)
+                       OR (existing.point_change IS NULL AND EXCLUDED.point_change IS NOT NULL)
+                       OR (existing.change IS NULL AND EXCLUDED.change IS NOT NULL)
+                       OR (existing.turnover_rs_cr IS NULL AND EXCLUDED.turnover_rs_cr IS NOT NULL)
+                       OR (existing.p_e IS NULL AND EXCLUDED.p_e IS NOT NULL)
+                       OR (existing.p_b IS NULL AND EXCLUDED.p_b IS NOT NULL)
+                       OR (existing.div_yield IS NULL AND EXCLUDED.div_yield IS NOT NULL)
+
                     RETURNING (xmax = 0) AS was_inserted
                     """,
                     batch,
@@ -914,6 +898,12 @@ def upload_jobs(jobs):
                     columns=job.get("columns") or []
                     rows=job.get("rows") or []
                     if not rows: continue
+                    # Accept both array rows and csv.DictReader-style dictionaries.
+                    # Derive headers from dict rows when the client omitted columns.
+                    if rows and isinstance(rows[0], dict):
+                        if not columns:
+                            columns = list(rows[0].keys())
+                        rows = [[row.get(col) for col in columns] for row in rows]
                     if kind == "daily_indices":
                         ni=_find_col(columns,"Index Name","index_name")
                         if ni < 0: raise ValueError("Daily NSE file is missing Index Name")
