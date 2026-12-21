@@ -26,7 +26,7 @@ Features:
 - Multiple stocks, indices, or MCX futures in one batch.
 - Dhan intraday and daily candle downloads.
 - CSV backup before PostgreSQL upload.
-- Upload original NSE daily index archive CSVs separately.
+- Enrich index daily candles from NSE archive CSVs stored in daily_files/.
 - Uses the current dhan_loader.py interfaces.
 """
 
@@ -37,6 +37,7 @@ from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
+import psycopg2
 
 import dhan_loader as dhan
 import server as db_server
@@ -451,7 +452,7 @@ def choose_instrument_batch():
     print("  2. BSE Stocks")
     print("  3. NSE Indices")
     print("  4. MCX Commodity Futures")
-    print("  5. Upload NSE daily archive CSV files")
+    print("  5. Update index statistics from daily_files CSVs")
     print("  q. Quit")
 
     choice = input("\nEnter choice: ").strip().lower()
@@ -613,31 +614,73 @@ def parse_nse_archive(path):
     return headers, rows
 
 
+
+# Historical NSE archive names -> current DB instrument names.
+NSE_INDEX_ALIASES = {
+    "CNX Auto": "Nifty Auto", "CNX Bank": "Nifty Bank",
+    "CNX IT": "Nifty IT", "CNX FMCG": "Nifty FMCG",
+    "CNX Pharma": "Nifty Pharma", "CNX Metal": "Nifty Metal",
+    "CNX Realty": "Nifty Realty", "CNX Energy": "Nifty Energy",
+    "CNX Infrastructure": "Nifty Infrastructure",
+    "CNX Finance": "Nifty Financial Services",
+    "CNX Midcap": "Nifty Midcap 100", "CNX 100": "Nifty 100",
+    "CNX 200": "Nifty 200", "CNX Smallcap": "Nifty Smallcap 100",
+    "CNX PSU Bank": "Nifty PSU Bank", "CNX PSE": "Nifty PSE",
+    "CNX MNC": "Nifty MNC", "CNX Commodities": "Nifty Commodities",
+    "CNX Consumption": "Nifty India Consumption",
+    "CNX Dividend Opportunities": "Nifty Dividend Opportunities 50",
+    "CNX High Beta": "Nifty High Beta 50",
+    "CNX Low Volatility": "Nifty Low Volatility 50",
+    "CNX Service Sector": "Nifty Services Sector",
+    "S&P CNX Nifty": "Nifty 50",
+}
+
+def _norm_index_name(value):
+    return re.sub(r"[^a-z0-9]", "", str(value or "").lower())
+
+def _resolve_index_id(name, lookup):
+    candidates = [name]
+    if name in NSE_INDEX_ALIASES:
+        candidates.append(NSE_INDEX_ALIASES[name])
+    if name.upper().startswith("CNX "):
+        candidates.append("Nifty " + name[4:].strip())
+    if name.upper().startswith("S&P CNX "):
+        tail = name[8:].strip()
+        candidates.extend((tail, "Nifty " + tail))
+    matches = set()
+    for candidate in candidates:
+        matches.update(lookup.get(_norm_index_name(candidate), set()))
+    if len(matches) > 1:
+        raise ValueError(f"Ambiguous instrument mapping for {name!r}: {sorted(matches)}")
+    return next(iter(matches)) if matches else None
+
 def upload_nse_archives():
+    """Enrich existing indices_daily rows from local NSE archive CSVs.
+
+    Only point_change/change/turnover_rs_cr/p_e/p_b/div_yield are updated.
+    No candles are inserted and OHLCV/shares_traded are never modified.
+    """
     if not DAILY_DIR.is_dir():
         print(f"NSE archive folder not found: {DAILY_DIR}")
         return
-
     files = sorted(
         (p for p in DAILY_DIR.glob("ind_close_all_*.csv") if nse_archive_file_date(p)),
         key=nse_archive_file_date,
     )
     if not files:
         print(f"No ind_close_all_DDMMYYYY.csv files found in {DAILY_DIR}")
+        print("Run: python3 download_nse_index_csv.py --start YYYY-MM-DD --end YYYY-MM-DD")
         return
 
-    print("\n" + "=" * 68)
-    print("       NSE DAILY INDEX ARCHIVE -> POSTGRESQL ENRICHMENT")
+    print("\\n" + "=" * 68)
+    print("       LOCAL NSE INDEX CSV -> POSTGRESQL STATISTICS UPDATE")
     print("=" * 68)
     print(f"Folder: {DAILY_DIR}")
     print(f"Files : {len(files):,}")
-    print("Archive statistics enrich matching indices_daily rows.")
-    print("Dhan OHLCV values are preserved by the server-side upsert.")
+    print("Only six statistics are updated on existing indices_daily rows.")
 
     while True:
-        start_text = input(
-            "\nStart date YYYY-MM-DD (Enter = all, q = quit): "
-        ).strip()
+        start_text = input("\\nStart date YYYY-MM-DD (Enter = all, q = quit): ").strip()
         if start_text.lower() in {"q", "quit"}:
             raise QuitSession
         try:
@@ -645,11 +688,8 @@ def upload_nse_archives():
             break
         except ValueError:
             print("Invalid start date.")
-
     while True:
-        end_text = input(
-            "End date YYYY-MM-DD (Enter = all, q = quit): "
-        ).strip()
+        end_text = input("End date YYYY-MM-DD (Enter = all, q = quit): ").strip()
         if end_text.lower() in {"q", "quit"}:
             raise QuitSession
         try:
@@ -661,52 +701,130 @@ def upload_nse_archives():
     if start and end and end < start:
         print("End date must be on or after start date.")
         return
-
-    selected = [
-        p for p in files
-        if (start is None or nse_archive_file_date(p) >= start)
-        and (end is None or nse_archive_file_date(p) <= end)
-    ]
+    selected = [p for p in files
+                if (start is None or nse_archive_file_date(p) >= start)
+                and (end is None or nse_archive_file_date(p) <= end)]
     if not selected:
         print("No archive files match the selected date range.")
         return
-
-    print(f"\nSelected files: {len(selected):,}")
-    print(f"Date range   : {nse_archive_file_date(selected[0])} to "
-          f"{nse_archive_file_date(selected[-1])}")
-    confirm = input("Upload these archive files? [y/N]: ").strip().lower()
-    if confirm not in {"y", "yes"}:
+    print(f"Selected files: {len(selected):,}")
+    print(f"Date range: {nse_archive_file_date(selected[0])} to {nse_archive_file_date(selected[-1])}")
+    if input("Update existing PostgreSQL rows? [y/N]: ").strip().lower() not in {"y", "yes"}:
         print("Cancelled.")
         return
 
-    succeeded = failed = total_rows = 0
-    for number, path in enumerate(selected, 1):
-        try:
-            columns, rows = parse_nse_archive(path)
-            result = db_server.upload_jobs([{
-                "kind": "daily_indices",
-                "exchange": "NSE",
-                "timeframe": "1d",
-                "columns": columns,
-                "rows": rows,
-            }])
-            succeeded += 1
-            total_rows += len(rows)
-            print(
-                f"[{number}/{len(selected)}] OK   {path.name}: "
-                f"{len(rows):,} rows\n    {result}"
-            )
-        except Exception as exc:
-            failed += 1
-            print(
-                f"[{number}/{len(selected)}] FAIL {path.name}: {exc}",
-                file=sys.stderr,
-            )
+    conn = psycopg2.connect(**db_server.DB)
+    totals = {"updated": 0, "unchanged_or_missing": 0, "unmatched": 0,
+              "ambiguous": 0, "bad_date": 0, "failed_files": 0, "empty_stats": 0}
+    unmatched = {}
+    update_sql = """
+        UPDATE indices_daily
+        SET point_change = COALESCE(%s, point_change),
+            change = COALESCE(%s, change),
+            turnover_rs_cr = COALESCE(%s, turnover_rs_cr),
+            p_e = COALESCE(%s, p_e),
+            p_b = COALESCE(%s, p_b),
+            div_yield = COALESCE(%s, div_yield)
+        WHERE instrument_id = %s
+          AND candle_time = ((%s::date + TIME '09:15:00') AT TIME ZONE 'Asia/Kolkata')
+          AND (
+            point_change IS DISTINCT FROM COALESCE(%s, point_change)
+            OR change IS DISTINCT FROM COALESCE(%s, change)
+            OR turnover_rs_cr IS DISTINCT FROM COALESCE(%s, turnover_rs_cr)
+            OR p_e IS DISTINCT FROM COALESCE(%s, p_e)
+            OR p_b IS DISTINCT FROM COALESCE(%s, p_b)
+            OR div_yield IS DISTINCT FROM COALESCE(%s, div_yield)
+          )
+    """
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    ALTER TABLE indices_daily
+                    ADD COLUMN IF NOT EXISTS point_change NUMERIC,
+                    ADD COLUMN IF NOT EXISTS change NUMERIC,
+                    ADD COLUMN IF NOT EXISTS turnover_rs_cr NUMERIC,
+                    ADD COLUMN IF NOT EXISTS p_e NUMERIC,
+                    ADD COLUMN IF NOT EXISTS p_b NUMERIC,
+                    ADD COLUMN IF NOT EXISTS div_yield NUMERIC
+                """)
+                cur.execute("""
+                    SELECT i.id, i.ticker, i.instrument_name, i.provider_symbol
+                    FROM instruments i
+                    JOIN exchanges e ON e.id = i.exchange_id
+                    WHERE e.exchange_code = 'NSE'
+                      AND i.instrument_type = 'INDEX'
+                      AND i.is_active = TRUE
+                """)
+                records = cur.fetchall()
+                lookup = {}
+                for iid, ticker, name, provider in records:
+                    for value in (ticker, name, provider):
+                        key = _norm_index_name(value)
+                        if key:
+                            lookup.setdefault(key, set()).add(iid)
+                if not records:
+                    raise RuntimeError("No active NSE INDEX instruments found in PostgreSQL.")
 
-    print("\nNSE ARCHIVE UPLOAD SUMMARY")
-    print(f"Files successful : {succeeded:,}")
-    print(f"Files failed     : {failed:,}")
-    print(f"Archive rows read: {total_rows:,}")
+        for file_no, path in enumerate(selected, 1):
+            counts = {"updated": 0, "unchanged_or_missing": 0, "unmatched": 0,
+                      "ambiguous": 0, "bad_date": 0, "empty_stats": 0}
+            try:
+                _, rows = parse_nse_archive(path)
+                with conn:
+                    with conn.cursor() as cur:
+                        for row in rows:
+                            name = row.get("Index Name", "").strip()
+                            try:
+                                instrument_id = _resolve_index_id(name, lookup)
+                            except ValueError:
+                                counts["ambiguous"] += 1
+                                unmatched[name] = unmatched.get(name, 0) + 1
+                                continue
+                            if instrument_id is None:
+                                counts["unmatched"] += 1
+                                unmatched[name] = unmatched.get(name, 0) + 1
+                                continue
+                            try:
+                                day = datetime.strptime(row["Index Date"].strip(), "%d-%m-%Y").date()
+                            except (ValueError, KeyError):
+                                counts["bad_date"] += 1
+                                continue
+                            raw_values = [row.get(k) for k in (
+                                "Points Change", "Change(%)", "Turnover (Rs. Cr.)",
+                                "P/E", "P/B", "Div Yield")]
+                            values = []
+                            for value in raw_values:
+                                value = str(value or "").strip().replace(",", "")
+                                values.append(None if value in {"", "-", "—", "NA", "N/A"} else float(value))
+                            if all(v is None for v in values):
+                                counts["empty_stats"] += 1
+                                continue
+                            params = tuple(values) + (instrument_id, day) + tuple(values)
+                            cur.execute(update_sql, params)
+                            counts["updated" if cur.rowcount else "unchanged_or_missing"] += 1
+                for key, value in counts.items():
+                    totals[key] += value
+                print(f"[{file_no}/{len(selected)}] {path.name}: "
+                      f"updated={counts['updated']:,}, "
+                      f"missing/unchanged={counts['unchanged_or_missing']:,}, "
+                      f"unmatched={counts['unmatched']:,}, "
+                      f"ambiguous={counts['ambiguous']:,}")
+            except Exception as exc:
+                conn.rollback()
+                totals["failed_files"] += 1
+                print(f"[{file_no}/{len(selected)}] FAILED {path.name}: {exc}", file=sys.stderr)
+    finally:
+        conn.close()
+
+    print("\\nNSE INDEX STATISTICS UPDATE SUMMARY")
+    for key, value in totals.items():
+        print(f"{key.replace('_', ' ').title():28}: {value:,}")
+    if unmatched:
+        print("\\nUnmatched archive names:")
+        for name, count in sorted(unmatched.items()):
+            print(f"  {name}: {count:,}")
+    print("Completed. OHLCV and shares_traded were not modified.")
 
 
 def main():
