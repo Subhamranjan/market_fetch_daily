@@ -37,6 +37,7 @@ import server as db_server
 
 BASE_DIR = Path(__file__).resolve().parent
 DOWNLOAD_DIR = BASE_DIR / "downloads"
+DAILY_FILES_DIR = BASE_DIR / "daily_files"
 
 TIMEFRAMES = {
     "1": ("1m", "1"),
@@ -448,81 +449,189 @@ def _normalize_nse_column(value):
 
 
 def download_nse_index_daily(instrument, start, end):
-    """Download daily index candles from NSE, using server.py's shared cache."""
+    """
+    Read daily NSE index candles from local daily_files.
+
+    Expected filename:
+        ind_close_all_DDMMYYYY.csv
+
+    Missing files and missing index records are skipped.
+    No API request is made.
+    """
+    columns = ["Date", "Open", "High", "Low", "Close", "Volume"]
+
     current = datetime.strptime(start, "%Y-%m-%d").date()
     end_date = datetime.strptime(end, "%Y-%m-%d").date()
-    wanted = _normalize_nse_column(instrument["ticker"])
+
+    if not DAILY_FILES_DIR.exists():
+        raise RuntimeError(
+            f"Daily files directory does not exist: {DAILY_FILES_DIR}"
+        )
+
+    # Match using both the Dhan ticker and display name.
+    ticker = _normalize_nse_column(instrument.get("ticker", ""))
+    name = _normalize_nse_column(instrument.get("name", ""))
+
+    # Common Dhan ticker aliases for NSE archive index names.
+    aliases = {
+        "nifty": ["nifty50", "spcnxnifty"],
+        "nifty50": ["nifty50", "spcnxnifty"],
+        "banknifty": ["niftybank", "cnxniftybank"],
+        "niftybank": ["niftybank", "cnxniftybank"],
+        "finnifty": ["niftyfinancialservices"],
+        "niftyfinancialservices": ["niftyfinancialservices"],
+        "niftyit": ["niftyit", "cnxniftyit"],
+        "niftynext50": ["niftynext50", "cnxniftyjunior"],
+    }
+
+    wanted_names = {ticker, name}
+    wanted_names.discard("")
+
+    for value in list(wanted_names):
+        wanted_names.update(aliases.get(value, []))
+
     records = []
-    missing_days = 0
-    checked_days = 0
+    missing_files = []
+    missing_index_dates = []
 
     while current <= end_date:
+
+        # NSE archive has no regular Saturday/Sunday trading files.
         if current.weekday() < 5:
-            checked_days += 1
+
+            filename = (
+                f"ind_close_all_{current.strftime('%d%m%Y')}.csv"
+            )
+            csv_path = DAILY_FILES_DIR / filename
+
+            if not csv_path.exists():
+                missing_files.append(current.strftime("%Y-%m-%d"))
+                current += timedelta(days=1)
+                continue
+
             try:
-                content, cache_path, was_cached = db_server.get_nse_daily_csv(
-                    current.strftime("%Y-%m-%d")
+                daily = pd.read_csv(
+                    csv_path,
+                    encoding="utf-8-sig",
+                    low_memory=False
                 )
-            except urllib.error.HTTPError as exc:
-                if exc.code in (404, 410):
-                    missing_days += 1  # NSE archive absent on holidays/non-trading days
+
+                columns_map = {
+                    _normalize_nse_column(col): col
+                    for col in daily.columns
+                }
+
+                required = [
+                    "indexname",
+                    "indexdate",
+                    "openindexvalue",
+                    "highindexvalue",
+                    "lowindexvalue",
+                    "closingindexvalue",
+                ]
+
+                absent = [
+                    col for col in required
+                    if col not in columns_map
+                ]
+
+                if absent:
+                    raise RuntimeError(
+                        f"Invalid CSV format: {csv_path}"
+                    )
+
+                name_col = columns_map["indexname"]
+
+                matches = daily[
+                    daily[name_col]
+                    .astype(str)
+                    .map(_normalize_nse_column)
+                    .isin(wanted_names)
+                ]
+
+                if matches.empty:
+                    missing_index_dates.append(
+                        current.strftime("%Y-%m-%d")
+                    )
                     current += timedelta(days=1)
                     continue
-                raise
 
-            daily = pd.read_csv(io.BytesIO(content), encoding="utf-8-sig")
-            columns = {_normalize_nse_column(c): c for c in daily.columns}
-            required = (
-                "indexname", "indexdate", "openindexvalue", "highindexvalue",
-                "lowindexvalue", "closingindexvalue"
-            )
-            absent = [c for c in required if c not in columns]
-            if absent:
-                raise RuntimeError(
-                    f"Unexpected NSE daily CSV columns in {cache_path}: "
-                    f"{list(daily.columns)}"
+                row = matches.iloc[0]
+
+                date_value = pd.to_datetime(
+                    row[columns_map["indexdate"]],
+                    errors="coerce",
+                    dayfirst=True
                 )
 
-            name_col = columns["indexname"]
-            rows = daily[
-                daily[name_col].astype(str).map(_normalize_nse_column) == wanted
-            ]
-            if not rows.empty:
-                row = rows.iloc[0]
-                candle_date = pd.to_datetime(
-                    row[columns["indexdate"]], errors="coerce", dayfirst=True
+                if pd.isna(date_value):
+                    current += timedelta(days=1)
+                    continue
+
+                def number(column):
+                    return pd.to_numeric(
+                        row[columns_map[column]],
+                        errors="coerce"
+                    )
+
+                volume_col = columns_map.get("volume")
+                volume = (
+                    pd.to_numeric(row[volume_col], errors="coerce")
+                    if volume_col
+                    else 0
                 )
+
                 values = {
-                    "Date": candle_date.strftime("%Y-%m-%d") if pd.notna(candle_date) else None,
-                    "Open": pd.to_numeric(row[columns["openindexvalue"]], errors="coerce"),
-                    "High": pd.to_numeric(row[columns["highindexvalue"]], errors="coerce"),
-                    "Low": pd.to_numeric(row[columns["lowindexvalue"]], errors="coerce"),
-                    "Close": pd.to_numeric(row[columns["closingindexvalue"]], errors="coerce"),
-                    "Volume": 0,
+                    "Date": date_value.strftime("%Y-%m-%d"),
+                    "Open": number("openindexvalue"),
+                    "High": number("highindexvalue"),
+                    "Low": number("lowindexvalue"),
+                    "Close": number("closingindexvalue"),
+                    "Volume": int(volume) if pd.notna(volume) else 0,
                 }
-                volume_col = columns.get("volume")
-                if volume_col:
-                    volume = pd.to_numeric(row[volume_col], errors="coerce")
-                    values["Volume"] = int(volume) if pd.notna(volume) else 0
-                if values["Date"] and all(
-                    pd.notna(values[k]) for k in ("Open", "High", "Low", "Close")
+
+                if all(
+                    pd.notna(values[key])
+                    for key in ("Open", "High", "Low", "Close")
                 ):
                     records.append(values)
 
-            if not was_cached:
-                time.sleep(0.15)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Error reading {csv_path}: {exc}"
+                ) from exc
+
         current += timedelta(days=1)
 
-    if not records:
-        raise RuntimeError(
-            f"No NSE daily candles found for {instrument['ticker']} from "
-            f"{start} to {end}. Checked {checked_days} weekdays; "
-            f"{missing_days} dates had no NSE archive file."
+    frame = pd.DataFrame(records, columns=columns)
+
+    if not frame.empty:
+        frame = (
+            frame.drop_duplicates(subset=["Date"])
+            .sort_values("Date")
+            .reset_index(drop=True)
         )
 
-    frame = pd.DataFrame(records)
-    frame = frame.drop_duplicates(subset=["Date"]).sort_values("Date")
-    return frame.reset_index(drop=True)
+    print("\nLOCAL NSE DAILY FILE SUMMARY")
+    print("-" * 50)
+    print(f"Instrument          : {instrument['ticker']}")
+    print(f"Date range          : {start} to {end}")
+    print(f"Daily files folder  : {DAILY_FILES_DIR}")
+    print(f"Candles found       : {len(frame):,}")
+    print(f"Missing CSV files   : {len(missing_files)}")
+    print(f"Missing index rows  : {len(missing_index_dates)}")
+
+    if missing_files:
+        print("\nFirst missing files:")
+        for day in missing_files[:10]:
+            print(f"  {day}")
+
+    if missing_index_dates:
+        print("\nFirst missing index records:")
+        for day in missing_index_dates[:10]:
+            print(f"  {day}")
+
+    return frame
 
 def download_frame(kind, instrument, exchange, interval, start, end):
     if kind == "stock":
