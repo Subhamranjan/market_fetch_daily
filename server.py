@@ -672,21 +672,23 @@ def _store_candles(
 
                     ON CONFLICT (instrument_id, candle_time)
                     DO UPDATE SET
-                        shares_traded = COALESCE(existing.shares_traded, EXCLUDED.shares_traded),
-                        point_change = COALESCE(existing.point_change, EXCLUDED.point_change),
-                        change = COALESCE(existing.change, EXCLUDED.change),
-                        turnover_rs_cr = COALESCE(existing.turnover_rs_cr, EXCLUDED.turnover_rs_cr),
-                        p_e = COALESCE(existing.p_e, EXCLUDED.p_e),
-                        p_b = COALESCE(existing.p_b, EXCLUDED.p_b),
-                        div_yield = COALESCE(existing.div_yield, EXCLUDED.div_yield)
+                        -- NSE archive is authoritative for daily index statistics.
+                        -- Keep the existing value only when the archive field is NULL.
+                        -- OHLCV columns are intentionally never updated here: Dhan remains
+                        -- the source of OHLCV candle data.
+                        point_change = COALESCE(EXCLUDED.point_change, existing.point_change),
+                        change = COALESCE(EXCLUDED.change, existing.change),
+                        turnover_rs_cr = COALESCE(EXCLUDED.turnover_rs_cr, existing.turnover_rs_cr),
+                        p_e = COALESCE(EXCLUDED.p_e, existing.p_e),
+                        p_b = COALESCE(EXCLUDED.p_b, existing.p_b),
+                        div_yield = COALESCE(EXCLUDED.div_yield, existing.div_yield)
 
-                    WHERE (existing.shares_traded IS NULL AND EXCLUDED.shares_traded IS NOT NULL)
-                       OR (existing.point_change IS NULL AND EXCLUDED.point_change IS NOT NULL)
-                       OR (existing.change IS NULL AND EXCLUDED.change IS NOT NULL)
-                       OR (existing.turnover_rs_cr IS NULL AND EXCLUDED.turnover_rs_cr IS NOT NULL)
-                       OR (existing.p_e IS NULL AND EXCLUDED.p_e IS NOT NULL)
-                       OR (existing.p_b IS NULL AND EXCLUDED.p_b IS NOT NULL)
-                       OR (existing.div_yield IS NULL AND EXCLUDED.div_yield IS NOT NULL)
+                    WHERE (EXCLUDED.point_change IS NOT NULL AND existing.point_change IS DISTINCT FROM EXCLUDED.point_change)
+                       OR (EXCLUDED.change IS NOT NULL AND existing.change IS DISTINCT FROM EXCLUDED.change)
+                       OR (EXCLUDED.turnover_rs_cr IS NOT NULL AND existing.turnover_rs_cr IS DISTINCT FROM EXCLUDED.turnover_rs_cr)
+                       OR (EXCLUDED.p_e IS NOT NULL AND existing.p_e IS DISTINCT FROM EXCLUDED.p_e)
+                       OR (EXCLUDED.p_b IS NOT NULL AND existing.p_b IS DISTINCT FROM EXCLUDED.p_b)
+                       OR (EXCLUDED.div_yield IS NOT NULL AND existing.div_yield IS DISTINCT FROM EXCLUDED.div_yield)
 
                     RETURNING (xmax = 0) AS was_inserted
                     """,
@@ -912,8 +914,8 @@ def upload_jobs(jobs):
                             name=str(_get(row,ni) or "").strip()
                             if name: groups.setdefault(name,[]).append(row)
                         for name, group in groups.items():
-                            received, inserted=_store_candles(cur,name,"NSE","1d",columns,group,"INDEX")
-                            messages.append(f"{name}: {inserted}/{received} daily candles inserted")
+                            received, inserted=_store_candles(cur,name,"NSE","1d",columns,group,"INDEX",instrument_name=name)
+                            messages.append(f"{name}: processed {received} NSE daily rows ({inserted} new rows; existing rows enriched where archive values were present)")
                     else:
                         ticker=str(job.get("ticker") or "").strip().upper()
                         exchange=str(job.get("exchange") or "NSE").upper()
