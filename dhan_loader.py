@@ -953,7 +953,68 @@ def fetch_index_daily(
 
     return _frame(payload)
 
+# ============================================================
+# MCX COMMODITY HISTORY CSV
+# ============================================================
 
+def commodity_history_csv(
+    symbol,
+    security_id_value,
+    start,
+    end,
+    interval="1d",
+):
+    interval = str(interval).strip().lower()
+
+    # --------------------------------------------------------
+    # DAILY DATA
+    # --------------------------------------------------------
+
+    if interval in ("1d", "d", "day", "daily"):
+
+        body = {
+            "securityId": str(security_id_value),
+            "exchangeSegment": "MCX_COMM",
+            "instrument": "FUTCOM",
+            "expiryCode": 1,
+            "oi": True,
+            "fromDate": str(start),
+            "toDate": (
+                pd.Timestamp(end).date()
+                + timedelta(days=1)
+            ).strftime("%Y-%m-%d"),
+        }
+
+        print(
+            f"\nDownloading MCX DAILY {symbol} | "
+            f"{start} to {end}"
+        )
+
+        payload = _post(HIST_URL, body)
+
+        frame = _frame(payload)
+
+    # --------------------------------------------------------
+    # INTRADAY DATA
+    # --------------------------------------------------------
+
+    else:
+
+        interval = interval.replace("m", "")
+
+        frame = fetch_commodity(
+            ticker=symbol,
+            security_id_value=security_id_value,
+            interval=interval,
+            start=start,
+            end=end,
+        )
+
+    # --------------------------------------------------------
+    # CSV OUTPUT
+    # --------------------------------------------------------
+
+    return frame.to_csv(index=False)
 # ============================================================
 # END
 # ============================================================
