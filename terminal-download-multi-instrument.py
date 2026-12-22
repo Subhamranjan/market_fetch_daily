@@ -31,6 +31,8 @@ Features:
 """
 
 import csv
+import json
+import numbers
 import re
 import sys
 from datetime import datetime
@@ -430,6 +432,7 @@ def download_frame(kind, instrument, exchange, interval, start, end):
             "kind": "commodity", "ticker": instrument["ticker"], "exchange": "MCX",
             "timeframe": interval, "provider_symbol": instrument["provider_symbol"],
             "instrument_name": instrument["name"],
+            "expiry": instrument.get("expiry"),
         }
         return make_candle_frame(df, interval, include_oi=True), job
 
@@ -508,6 +511,121 @@ def add_instruments(kind, exchange, first):
         print(f"Added {item['name']} ({item['ticker']}); total: {len(instruments)}")
 
 
+
+# ============================================================
+# MCX COMMODITY TERMINAL PREVIEW / EXPORT
+# ============================================================
+
+def commodity_table_name(interval):
+    """Return the existing commodity candle table for a Dhan interval."""
+    return "market_daily" if interval == "1d" else f"market_{interval}min"
+
+
+def commodity_output_rows(frame, job_info):
+    """Convert the downloaded commodity frame to the web-panel column layout."""
+    rows = []
+    for row in frame.itertuples(index=False):
+        values = list(row)
+        record = {
+            "ticker": job_info["ticker"],
+            "exchange": "MCX",
+            "security_id": job_info["provider_symbol"],
+            "expiry": job_info.get("expiry") or None,
+            "datetime": values[0],
+            "open": values[1],
+            "high": values[2],
+            "low": values[3],
+            "close": values[4],
+            "volume": values[5],
+            "open_interest": values[6] if len(values) > 6 else 0,
+        }
+        rows.append(record)
+    return rows
+
+
+def commodity_sql(rows, table):
+    """Build a PostgreSQL INSERT preview matching the commodity upload fields."""
+    if not re.fullmatch(r"[a-z_][a-z0-9_]*", table):
+        raise ValueError("Invalid SQL table name.")
+    columns = [
+        "ticker", "exchange", "security_id", "expiry", "datetime",
+        "open", "high", "low", "close", "volume", "open_interest",
+    ]
+
+    def value(v):
+        if v is None or pd.isna(v):
+            return "NULL"
+        if isinstance(v, numbers.Number):
+            return str(v)
+        if isinstance(v, pd.Timestamp):
+            v = v.to_pydatetime().strftime("%Y-%m-%d %H:%M:%S")
+        return "'" + str(v).replace("'", "''") + "'"
+
+    tuples = [
+        "(" + ", ".join(value(row.get(col)) for col in columns) + ")"
+        for row in rows
+    ]
+    return (
+        f'INSERT INTO "{table}" ({", ".join(chr(34) + c + chr(34) for c in columns)}) VALUES\n'
+        + ",\n".join(tuples) + ";"
+    )
+
+
+def review_commodity_download(frame, job_info, csv_path):
+    """Interactive terminal equivalent of the commodity web-panel actions."""
+    rows = commodity_output_rows(frame, job_info)
+    table = commodity_table_name(job_info["timeframe"])
+    DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+    while True:
+        print("\n" + "=" * 68)
+        print("MCX COMMODITY DOWNLOAD")
+        print("=" * 68)
+        print(f"Contract     : {job_info['ticker']}")
+        print(f"Security ID  : {job_info['provider_symbol']}")
+        print(f"Expiry       : {job_info.get('expiry', 'Not provided')}")
+        print(f"Timeframe    : {job_info['timeframe']}")
+        print(f"Candles      : {len(frame):,}")
+        print(f"CSV backup   : {csv_path}")
+        print(f"Database table: {table}")
+        print("-" * 68)
+        print("  1. Preview candles (first/last rows)")
+        print("  2. Print SQL")
+        print("  3. Save SQL")
+        print("  4. Save JSON")
+        print("  5. Save CSV")
+        print("  6. Upload to PostgreSQL")
+        print("  0. Finish this download")
+
+        choice = input("Choose action: ").strip().lower()
+        if choice == "1":
+            print("\nFirst 20 candles:")
+            print(frame.head(20).to_string(index=False))
+            if len(frame) > 20:
+                print("\nLast 10 candles:")
+                print(frame.tail(10).to_string(index=False))
+        elif choice in {"2", "3"}:
+            sql = commodity_sql(rows, table)
+            if choice == "2":
+                print("\n" + sql)
+            else:
+                path = DOWNLOAD_DIR / (safe_filename(job_info["ticker"]) + "_" + job_info["timeframe"] + ".sql")
+                path.write_text(sql + "\n", encoding="utf-8")
+                print(f"SQL saved: {path}")
+        elif choice == "4":
+            path = DOWNLOAD_DIR / (safe_filename(job_info["ticker"]) + "_" + job_info["timeframe"] + ".json")
+            path.write_text(json.dumps(rows, indent=2, default=str) + "\n", encoding="utf-8")
+            print(f"JSON saved: {path}")
+        elif choice == "5":
+            print(f"CSV already saved: {csv_path}")
+        elif choice == "6":
+            result = db_server.upload_jobs([frame_to_upload_job(frame, job_info)])
+            print("\n" + str(result))
+        elif choice in {"0", "q", "quit"}:
+            return
+        else:
+            print("Invalid choice.")
+
 def download_batch(kind, exchange, instruments):
     selected_timeframes = choose_timeframes(allow_daily=True)
     start, end = ask_date("Start date"), ask_date("End date")
@@ -561,10 +679,13 @@ def download_batch(kind, exchange, instruments):
                 print("\nLast 3 rows:")
                 print(frame.tail(3).to_string(index=False))
 
-                result = db_server.upload_jobs([
-                    frame_to_upload_job(frame, job_info)
-                ])
-                print("\n" + str(result))
+                if kind == "commodity":
+                    review_commodity_download(frame, job_info, path)
+                else:
+                    result = db_server.upload_jobs([
+                        frame_to_upload_job(frame, job_info)
+                    ])
+                    print("\n" + str(result))
                 succeeded.append((item["ticker"], label, len(frame), str(path)))
                 total_candles += len(frame)
             except Exception as exc:

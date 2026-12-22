@@ -5,6 +5,11 @@ const DATA = { d: null, h: null, s: null };
 const OUTNAME = { d: "market_daily", h: "index_history", s: "stock_history" };
 document.getElementById("start").value = new Date().toLocaleDateString("en-GB");
 
+
+// ============================================================
+// CORE UI / TAB NAVIGATION
+// ============================================================
+
 function showTab(name) {
     const tabs = ["Daily", "Hist", "Stock", "Commodity", "Database"];
     for (const n of tabs) {
@@ -18,6 +23,11 @@ function showTab(name) {
         loadDatabaseStats();
     }
 }
+
+
+// ============================================================
+// DATABASE INVENTORY HELPERS
+// ============================================================
 
 function formatInventoryCell(data) {
     if (!data || data.count === 0) {
@@ -207,6 +217,11 @@ function renderCommodityInventory(elementId, rows) {
     `).join("");
 }
 
+
+// ============================================================
+// DATABASE MONITOR
+// ============================================================
+
 async function loadDatabaseStats() {
 
     const status = document.getElementById("db-status");
@@ -395,6 +410,11 @@ async function loadDatabaseStats() {
     }
 }
 
+
+// ============================================================
+// DOWNLOAD PROGRESS
+// ============================================================
+
 async function readResponseWithProgress(response, prefix, label = "Downloading") {
     const progress = document.getElementById(prefix + "Progress");
     const text = document.getElementById(prefix + "ProgressText");
@@ -446,6 +466,11 @@ async function readResponseWithProgress(response, prefix, label = "Downloading")
 
     return result;
 }
+
+
+// ============================================================
+// DAILY / INDEX DATA TRANSFORMATIONS
+// ============================================================
 
 function addChangeColumns(rows, minDate) {
     if (!rows || rows.length < 2) return rows;
@@ -530,6 +555,11 @@ function addChangeColumns(rows, minDate) {
     }
     return [headers, ...body];
 }
+
+
+// ============================================================
+// OUTPUT FORMAT / SQL / JSON
+// ============================================================
 
 function toggleFormat() {
     outFormat = outFormat === "sql" ? "json" : "sql";
@@ -681,6 +711,11 @@ function downloadOut(p) {
     downloadBlob(text, name + "." + ext, ext === "sql" ? "text/plain;charset=utf-8" : "application/json");
 }
 
+
+// ============================================================
+// CSV / HTML TABLE UTILITIES
+// ============================================================
+
 function parseCSV(text) {
     text = String(text ?? "").replace(/^\uFEFF/, "");
     const rows = []; let row = [], field = "", quoted = false;
@@ -717,6 +752,11 @@ function tableHTML(rows) {
         ).join("") +
         "</tbody></table>";
 }
+
+
+// ============================================================
+// DATE / WORKDAY UTILITIES
+// ============================================================
 
 const pad = n => String(n).padStart(2, "0");
 const fmtDMY = d => pad(d.getDate()) + "/" + pad(d.getMonth() + 1) + "/" + d.getFullYear();
@@ -761,6 +801,11 @@ function run() {
     out.innerHTML = `<b>Start:</b> ${fmtDMY(start)}<br><b>Workday:</b> ${fmtDMY(result)}<br><b>Text date:</b> ${textDate(result)}<br><b>URL:</b> <a href="${esc(url)}" target="_blank" rel="noopener">${esc(url)}</a>`;
     loadCsv(url);
 }
+
+// ============================================================
+// DAILY CSV FETCH / CACHE
+// ============================================================
+
 function showCSV(text) {
     const rows = parseCSV(text), wrap = document.getElementById("csvwrap"), st = document.getElementById("status");
     if (rows.length < 2) {
@@ -836,6 +881,11 @@ document.getElementById("file").addEventListener("change", e => {
 });
 
 // HISTORICAL INDEX DATA
+
+// ============================================================
+// INDEX HISTORY
+// ============================================================
+
 let INDEX_LIST = [
     "NIFTY 50", "NIFTY NEXT 50", "NIFTY 100", "NIFTY 200", "NIFTY 500",
     "NIFTY MIDCAP 50", "NIFTY MIDCAP 100", "NIFTY MIDCAP 150",
@@ -1245,6 +1295,11 @@ async function appendToday() {
 }
 
 // DHAN STOCK DATA
+
+// ============================================================
+// DATABASE UPLOAD
+// ============================================================
+
 function cellValue(v) {
     v = String(v ?? "").trim();
     if (v === "" || v === "-") return null;
@@ -1322,6 +1377,11 @@ async function uploadDB(p) {
         st.className = "status err"; st.textContent = "Upload failed: " + e.message;
     }
 }
+
+
+// ============================================================
+// STOCK HISTORY
+// ============================================================
 
 const SDATA = {}; let sView = null; let SEXCH = "NSE";
 const sStatus = (msg, isErr = false) => { const e = document.getElementById("sStatus"); e.className = "status" + (isErr ? " err" : ""); e.textContent = msg; };
@@ -1489,6 +1549,11 @@ async function loadStockTodayOnly() {
 // =====================================================
 // MCX COMMODITY FUTURES
 // =====================================================
+
+// ============================================================
+// MCX COMMODITY FUTURES
+// ============================================================
+
 let COMMODITY_CONTRACTS = [];
 let COMMODITY_ROWS = null;
 let COMMODITY_SELECTED = null;
