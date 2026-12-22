@@ -165,6 +165,26 @@ INDEX_TABLES = {
     "1d": "indices_daily",
 }
 
+# Python code uses 
+def normalize_timeframe(value):
+    timeframe = str(value or "1d").strip().lower()
+
+    aliases = {
+        "1": "1m",
+        "5": "5m",
+        "15": "15m",
+        "25": "25m",
+        "60": "60m",
+        "1min": "1m",
+        "5min": "5m",
+        "15min": "15m",
+        "25min": "25m",
+        "60min": "60m",
+        "daily": "1d",
+    }
+
+    return aliases.get(timeframe, timeframe)
+
 IST_TZ = "Asia/Kolkata"
 
 def _norm(s):
@@ -266,6 +286,7 @@ def _store_candles(
     is_index = str(kind).upper() == "INDEX"
     is_commodity = str(kind).upper() == "COMMODITY"
 
+    timeframe = normalize_timeframe(timeframe)
     # --------------------------------------------------
     # 1. SELECT CANDLE TABLE
     # --------------------------------------------------
@@ -950,7 +971,7 @@ def count_existing_candles(
 ):
     """Return the number of candles already stored in the requested range."""
     exchange = str(exchange).strip().upper()
-    timeframe = str(timeframe).strip()
+    timeframe = normalize_timeframe(timeframe)
     kind = str(kind).strip().lower()
 
     if kind == "index":
