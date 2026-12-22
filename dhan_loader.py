@@ -802,22 +802,56 @@ def fetch_commodity(
     end,
     skip_existing=None,
 ):
+    interval = str(interval).strip().lower()
 
-    interval = str(interval)
+    # --------------------------------------------------------
+    # DAILY DATA — use Dhan historical endpoint
+    # --------------------------------------------------------
+
+    if interval in ("1d", "d", "day", "daily"):
+
+        if skip_existing and skip_existing(
+            pd.Timestamp(start).date(),
+            pd.Timestamp(end).date()
+        ):
+            print(f"{start} to {end}: SKIPPED — already in PostgreSQL")
+            return _combine_frames([])
+
+        body = {
+            "securityId": str(security_id_value),
+            "exchangeSegment": "MCX_COMM",
+            "instrument": "FUTCOM",
+            "expiryCode": 1,
+            "oi": True,
+            "fromDate": str(start),
+            "toDate": (
+                pd.Timestamp(end).date() + timedelta(days=1)
+            ).strftime("%Y-%m-%d"),
+        }
+
+        print(
+            f"\nDownloading COMMODITY DAILY {ticker} | "
+            f"{start} to {end}"
+        )
+
+        payload = _post(HIST_URL, body)
+        return _frame(payload)
+
+    # --------------------------------------------------------
+    # INTRADAY DATA
+    # --------------------------------------------------------
+
+    interval = interval.replace("m", "")
 
     if interval not in INTRADAY_INTERVALS:
-
         raise DhanError(
             f"Unsupported commodity interval: {interval}"
         )
 
     sid = str(security_id_value)
-
     frames = []
 
-    chunks = list(
-        _date_chunks(start, end)
-    )
+    chunks = list(_date_chunks(start, end))
 
     print(
         f"\nDownloading COMMODITY {ticker} | "
@@ -831,7 +865,11 @@ def fetch_commodity(
     ):
 
         if skip_existing and skip_existing(chunk_start, chunk_end):
-            print(f"[{index}/{len(chunks)}] {chunk_start} to {chunk_end}: SKIPPED — already in PostgreSQL")
+            print(
+                f"[{index}/{len(chunks)}] "
+                f"{chunk_start} to {chunk_end}: "
+                "SKIPPED — already in PostgreSQL"
+            )
             continue
 
         body = {
@@ -840,14 +878,8 @@ def fetch_commodity(
             "instrument": "FUTCOM",
             "interval": interval,
             "oi": True,
-
-            "fromDate": (
-                f"{chunk_start} 09:00:00"
-            ),
-
-            "toDate": (
-                f"{chunk_end} 23:30:00"
-            ),
+            "fromDate": f"{chunk_start} 09:00:00",
+            "toDate": f"{chunk_end} 23:30:00",
         }
 
         print(
@@ -855,19 +887,13 @@ def fetch_commodity(
             f"{chunk_start} to {chunk_end}"
         )
 
-        payload = _post(
-            INTRA_URL,
-            body,
-        )
-
+        payload = _post(INTRA_URL, body)
         frame = _frame(payload)
 
         if not frame.empty:
             frames.append(frame)
 
     return _combine_frames(frames)
-
-
 # ============================================================
 # FETCH EQUITY DAILY
 # ============================================================
