@@ -2,7 +2,7 @@ import os
 import time
 import requests
 import pandas as pd
-
+import re
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
@@ -316,6 +316,138 @@ def load_master(exchange=None, force_refresh=False):
         raise DhanError(
             f"Failed to load Dhan instrument master: {exc}"
         ) from exc
+
+# ============================================================
+# MCX COMMODITY CONTRACT SEARCH
+# ============================================================
+
+def search_commodity_contracts(query="", limit=100):
+
+    master = load_master()
+
+    query = str(query or "").strip().upper()
+
+    # --------------------------------------------------------
+    # FILTER MCX FUTURES
+    # --------------------------------------------------------
+
+    mcx = master[
+        (master["SEM_EXM_EXCH_ID"].str.upper() == "MCX") &
+        (master["SEM_SEGMENT"].str.upper() == "M")
+    ].copy()
+
+    # Only commodity futures.
+    mcx = mcx[
+        mcx["SEM_INSTRUMENT_NAME"].str.upper().isin(
+            ["FUTCOM", "FUTURES"]
+        )
+    ]
+
+    # --------------------------------------------------------
+    # SEARCH
+    # --------------------------------------------------------
+
+    if query:
+
+        mcx = mcx[
+            mcx["SEM_TRADING_SYMBOL"].str.upper().str.contains(
+                query, regex=False
+            )
+            |
+            mcx["SEM_CUSTOM_SYMBOL"].str.upper().str.contains(
+                query, regex=False
+            )
+        ]
+
+    # --------------------------------------------------------
+    # PREPARE CONTRACT RESULTS
+    # --------------------------------------------------------
+
+    results = []
+
+    for _, row in mcx.iterrows():
+
+        symbol = str(
+            row["SEM_TRADING_SYMBOL"]
+        ).strip().upper()
+
+        security_id_value = str(
+            row["SEM_SMST_SECURITY_ID"]
+        ).strip()
+
+        instrument_name = str(
+            row["SEM_CUSTOM_SYMBOL"]
+        ).strip()
+
+        # Extract expiry from trading symbol.
+        # Example: GOLDPETAL-31DEC2026-FUT
+
+        expiry = None
+
+        match = re.search(
+            r"-(\d{2}[A-Z]{3}\d{4})-FUT$",
+            symbol
+        )
+
+        if match:
+
+            expiry_code = match.group(1)
+
+            try:
+
+                expiry = datetime.strptime(
+                    expiry_code,
+                    "%d%b%Y"
+                ).strftime("%Y-%m-%d")
+
+            except ValueError:
+
+                expiry = expiry_code
+
+        # Extract commodity name.
+        commodity = re.sub(
+            r"-\d{2}[A-Z]{3}\d{4}-FUT$",
+            "",
+            symbol
+        )
+
+        # ----------------------------------------------------
+        # RETURN CONTRACT
+        # ----------------------------------------------------
+
+        results.append({
+
+            "symbol": symbol,
+
+            "security_id": security_id_value,
+
+            "commodity": commodity,
+
+            "contract": instrument_name,
+
+            "instrument_name": instrument_name,
+
+            "trading_symbol": symbol,
+
+            "expiry": expiry,
+
+            "exchange": "MCX",
+
+        })
+
+    # --------------------------------------------------------
+    # SORT BY COMMODITY AND EXPIRY
+    # --------------------------------------------------------
+
+    results.sort(
+        key=lambda x: (
+            x["commodity"],
+            x["expiry"] or ""
+        )
+    )
+
+    return results[:limit]
+
 
 # ============================================================
 # SECURITY ID LOOKUP
