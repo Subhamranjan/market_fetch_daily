@@ -463,16 +463,20 @@ def frame_to_upload_job(frame, job_info):
     return job
 
 def resolve_instrument_names(kind, exchange, raw_names):
-    """Resolve comma-separated names/tickers against the Dhan instrument master."""
+    """Resolve multiple instruments using aliases and Dhan master."""
+
     if kind == "stock":
         rows = stock_options(exchange)
         symbol_col, name_col = "symbol", "name"
+
     elif kind == "index":
         rows = index_options()
         symbol_col, name_col = "index_name", "index_name"
+
     elif kind == "commodity":
         rows = commodity_options()
         symbol_col, name_col = "symbol", "name"
+
     else:
         raise ValueError(f"Unknown instrument type: {kind}")
 
@@ -480,10 +484,19 @@ def resolve_instrument_names(kind, exchange, raw_names):
     seen = set()
 
     for raw in raw_names:
-        query = raw.strip()
-        if not query:
+
+        original_query = raw.strip()
+
+        if not original_query:
             continue
 
+        # Apply aliases
+        query = normalize_instrument_name(original_query)
+
+        if query.casefold() != original_query.casefold():
+            print(f"Alias: {original_query} -> {query}")
+
+        # Exact matching
         exact = rows[
             rows[symbol_col].astype(str).str.casefold().eq(query.casefold())
             | rows[name_col].astype(str).str.casefold().eq(query.casefold())
@@ -491,7 +504,9 @@ def resolve_instrument_names(kind, exchange, raw_names):
 
         if len(exact) == 1:
             match = exact.iloc[0]
+
         else:
+            # Partial matching
             matches = rows[
                 rows[symbol_col].astype(str).str.contains(
                     query, case=False, na=False, regex=False
@@ -502,25 +517,36 @@ def resolve_instrument_names(kind, exchange, raw_names):
             ]
 
             if matches.empty:
-                print(f"NOT FOUND: {query}")
+                print(f"NOT FOUND: {original_query}")
                 continue
+
             if len(matches) > 1:
-                print(f"\nAMBIGUOUS: '{query}' matches multiple instruments:")
+                print(f"\nAMBIGUOUS: '{original_query}' matches multiple instruments:")
+
                 for _, row in matches.head(20).iterrows():
                     print(f"  {row[name_col]} ({row[symbol_col]})")
+
                 print("Enter the exact ticker/name instead; this item was skipped.")
                 continue
+
             match = matches.iloc[0]
 
+        # Extract Dhan instrument information
         ticker = str(match[symbol_col]).strip()
+
         if kind == "index":
             name = ticker
             provider_symbol = str(match["security_id"]).split(".")[0]
+
         else:
             name = str(match[name_col]).strip() or ticker
-            provider_symbol = str(match["SEM_SMST_SECURITY_ID"]).split(".")[0]
+            provider_symbol = str(
+                match["SEM_SMST_SECURITY_ID"]
+            ).split(".")[0]
 
+        # Prevent duplicates
         key = (ticker.casefold(), provider_symbol)
+
         if key in seen:
             print(f"SKIPPED duplicate: {ticker}")
             continue
@@ -530,11 +556,13 @@ def resolve_instrument_names(kind, exchange, raw_names):
             "name": name,
             "provider_symbol": provider_symbol,
         }
+
         if kind == "commodity" and "expiry" in match.index:
             item["expiry"] = str(match["expiry"])
 
         instruments.append(item)
         seen.add(key)
+
         print(f"Resolved: {name} ({ticker})")
 
     return instruments
