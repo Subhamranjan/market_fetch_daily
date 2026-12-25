@@ -66,6 +66,16 @@ NSE_REQUIRED_HEADERS = {
     "p/e", "p/b", "div yield",
 }
 
+INSTRUMENT_ALIASES = {
+    "NIFTYMID50": "NIFTY MIDCAP 50",
+    "NIFTY_MIDCAP_50": "NIFTY MIDCAP 50",
+    "NIFTY MIDCAP 50": "NIFTY MIDCAP 50",
+}
+
+def normalize_instrument_name(name):
+    cleaned = name.strip().upper()
+
+    return INSTRUMENT_ALIASES.get(cleaned, name.strip())
 
 class QuitSession(Exception):
     pass
