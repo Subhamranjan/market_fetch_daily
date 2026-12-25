@@ -222,14 +222,19 @@ def _ensure_exchange(cur, code):
                    RETURNING id""", (code, name))
     return cur.fetchone()[0]
 
-def _instrument(cur, exchange_id, ticker, name, kind, provider_symbol=None):
-    cur.execute("""INSERT INTO instruments(exchange_id,ticker,instrument_name,provider_symbol,instrument_type,is_active)
-                   VALUES (%s,%s,%s,%s,%s,TRUE)
+def _instrument(cur, exchange_id, ticker, name, kind, provider_symbol=None, dhan_security_id=None):
+    cur.execute("""INSERT INTO instruments(
+                       exchange_id,ticker,instrument_name,provider_symbol,
+                       dhan_security_id,instrument_type,is_active
+                   )
+                   VALUES (%s,%s,%s,%s,%s,%s,TRUE)
                    ON CONFLICT(exchange_id,ticker) DO UPDATE SET
                      instrument_name=EXCLUDED.instrument_name,
                      provider_symbol=COALESCE(EXCLUDED.provider_symbol,instruments.provider_symbol),
+                     dhan_security_id=COALESCE(EXCLUDED.dhan_security_id,instruments.dhan_security_id),
                      instrument_type=EXCLUDED.instrument_type, updated_at=NOW()
-                   RETURNING id""", (exchange_id, ticker, name, provider_symbol, kind))
+                   RETURNING id""",
+                (exchange_id, ticker, name, provider_symbol, dhan_security_id, kind))
     iid = cur.fetchone()[0]
     if kind == "INDEX":
         cur.execute("INSERT INTO indices(instrument_id) VALUES (%s) ON CONFLICT(instrument_id) DO NOTHING", (iid,))
@@ -273,15 +278,16 @@ def _number(v, required=False):
     return float(str(v).replace(",", "").strip())
 
 def _store_candles(
-    cur,
-    ticker,
-    exchange,
-    timeframe,
-    columns,
-    rows,
-    kind="EQUITY",
-    provider_symbol=None,
-    instrument_name=None
+        cur,
+        ticker,
+        exchange,
+        timeframe,
+        columns,
+        rows,
+        kind="EQUITY",
+        provider_symbol=None,
+        instrument_name=None,
+        dhan_security_id=None,
 ):
     is_index = str(kind).upper() == "INDEX"
     is_commodity = str(kind).upper() == "COMMODITY"
@@ -317,80 +323,96 @@ def _store_candles(
 
         ticker_key = normalize(ticker)
         name_key = normalize(instrument_name)
-        provider_key = normalize(provider_symbol)
 
-        cur.execute("""
-            SELECT
-                id,
-                ticker,
-                instrument_name,
-                provider_symbol
-            FROM instruments
-            WHERE exchange_id = %s
-              AND instrument_type = 'INDEX'
-              AND is_active = TRUE
-              AND (
-                    (
-                        %s <> ''
-                        AND regexp_replace(
-                            lower(COALESCE(ticker, '')),
-                            '[^a-z0-9]', '', 'g'
-                        ) = %s
-                    )
-                    OR
-                    (
-                        %s <> ''
-                        AND regexp_replace(
-                            lower(COALESCE(instrument_name, '')),
-                            '[^a-z0-9]', '', 'g'
-                        ) = %s
-                    )
-                    OR
-                    (
-                        %s <> ''
-                        AND regexp_replace(
-                            lower(COALESCE(provider_symbol, '')),
-                            '[^a-z0-9]', '', 'g'
-                        ) = %s
-                    )
-              )
-            ORDER BY id
-        """, (
-            exid,
-            ticker_key, ticker_key,
-            name_key, name_key,
-            provider_key, provider_key
-        ))
+        if dhan_security_id is not None:
+            # Dhan download: resolve directly to the canonical instrument
+            # using its dedicated Dhan security ID.
+            cur.execute(
+                """
+                SELECT
+                    i.id,
+                    i.ticker,
+                    i.instrument_name,
+                    i.provider_symbol,
+                    i.dhan_security_id
+                FROM instruments i
+                JOIN indices ix
+                    ON ix.instrument_id = i.id
+                WHERE i.exchange_id = %s
+                  AND i.instrument_type = 'INDEX'
+                  AND i.is_active = TRUE
+                  AND i.dhan_security_id = %s
+                ORDER BY i.id
+                """,
+                (exid, str(dhan_security_id)),
+            )
+
+        else:
+            # NSE daily archive: it has an index name, not a Dhan ID.
+            # Search only canonical instruments registered in indices.
+            cur.execute(
+                """
+                SELECT
+                    i.id,
+                    i.ticker,
+                    i.instrument_name,
+                    i.provider_symbol,
+                    i.dhan_security_id
+                FROM instruments i
+                JOIN indices ix
+                    ON ix.instrument_id = i.id
+                WHERE i.exchange_id = %s
+                  AND i.instrument_type = 'INDEX'
+                  AND i.is_active = TRUE
+                  AND (
+                        (
+                            %s <> ''
+                            AND regexp_replace(
+                                lower(COALESCE(i.ticker, '')),
+                                '[^a-z0-9]', '', 'g'
+                            ) = %s
+                        )
+                        OR
+                        (
+                            %s <> ''
+                            AND regexp_replace(
+                                lower(COALESCE(i.instrument_name, '')),
+                                '[^a-z0-9]', '', 'g'
+                            ) = %s
+                        )
+                  )
+                ORDER BY i.id
+                """,
+                (
+                    exid,
+                    ticker_key, ticker_key,
+                    name_key, name_key,
+                ),
+            )
 
         matches = cur.fetchall()
 
         if not matches:
             raise ValueError(
-                f"Index not found: "
+                f"Canonical index not found: "
                 f"ticker={ticker}, "
                 f"name={instrument_name}, "
-                f"provider_symbol={provider_symbol}, "
+                f"dhan_security_id={dhan_security_id}, "
                 f"exchange={exchange}"
             )
 
         if len(matches) > 1:
             details = ", ".join(
                 f"id={r[0]} ticker={r[1]} "
-                f"name={r[2]} provider={r[3]}"
+                f"name={r[2]} dhan_id={r[4]}"
                 for r in matches
             )
 
             raise ValueError(
-                f"Ambiguous index mapping for '{ticker}': {details}"
+                f"Ambiguous canonical index mapping: {details}"
             )
 
         iid = matches[0][0]
-
-        cur.execute("""
-            INSERT INTO indices (instrument_id)
-            VALUES (%s)
-            ON CONFLICT (instrument_id) DO NOTHING
-        """, (iid,))
 
     else:
 
@@ -401,7 +423,8 @@ def _store_candles(
             ticker,
             instrument_name or ticker,
             kind,
-            provider_symbol or ticker
+            provider_symbol or ticker,
+            dhan_security_id=dhan_security_id,
         )
 
     # --------------------------------------------------
@@ -896,6 +919,7 @@ def _store_candles(
             "exchange": exchange,
             "ticker": ticker,
             "provider_symbol": provider_symbol,
+            "dhan_security_id": dhan_security_id,
             "instrument_name": instrument_name,
             "table": table,
             "open_interest_stored": (
@@ -953,7 +977,8 @@ def upload_jobs(jobs):
                         received, inserted = _store_candles(
                             cur, ticker, exchange, timeframe, columns, rows, itype,
                             provider_symbol=job.get("provider_symbol"),
-                            instrument_name=job.get("instrument_name")
+                            instrument_name=job.get("instrument_name"),
+                            dhan_security_id=job.get("dhan_security_id"),
                         )
                         messages.append(f"{ticker} ({exchange}) {timeframe}: {inserted}/{received} candles inserted")
         return "Upload completed. " + "; ".join(messages)
@@ -968,8 +993,13 @@ def count_existing_candles(
     kind,
     start_date,
     end_date,
+    dhan_security_id=None,
 ):
-    """Return the number of candles already stored in the requested range."""
+    """Count candles for a selected instrument without ambiguous index aliases.
+
+    Index lookups are restricted to canonical rows registered in ``indices``.
+    When the caller has a Dhan security ID, it is the authoritative key.
+    """
     exchange = str(exchange).strip().upper()
     timeframe = normalize_timeframe(timeframe)
     kind = str(kind).strip().lower()
@@ -989,65 +1019,85 @@ def count_existing_candles(
     if not table:
         raise ValueError(f"Unsupported timeframe: {timeframe}")
 
-    normalized_ticker = re.sub(
-        r"[^a-z0-9]", "", str(ticker).strip().lower()
-    )
-
+    normalized_ticker = re.sub(r"[^a-z0-9]", "", str(ticker).strip().lower())
     conn = psycopg2.connect(**DB)
     try:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT i.id
-                FROM instruments i
-                JOIN exchanges e ON e.id = i.exchange_id
-                WHERE e.exchange_code = %s
-                  AND i.instrument_type = %s
-                  AND (
-                    UPPER(i.ticker) = UPPER(%s)
-                    OR regexp_replace(
-                        lower(COALESCE(i.ticker, '')),
-                        '[^a-z0-9]', '', 'g'
-                    ) = %s
-                    OR regexp_replace(
-                        lower(COALESCE(i.instrument_name, '')),
-                        '[^a-z0-9]', '', 'g'
-                    ) = %s
-                  )
-                ORDER BY i.id
-                """,
-                (
-                    exchange,
-                    instrument_type,
-                    str(ticker).strip(),
-                    normalized_ticker,
-                    normalized_ticker,
-                ),
-            )
-            matches = cur.fetchall()
+        with conn:
+            with conn.cursor() as cur:
+                if kind == "index":
+                    if dhan_security_id is not None:
+                        cur.execute(
+                            """
+                            SELECT i.id
+                            FROM instruments i
+                            JOIN exchanges e ON e.id = i.exchange_id
+                            JOIN indices ix ON ix.instrument_id = i.id
+                            WHERE e.exchange_code = %s
+                              AND i.instrument_type = 'INDEX'
+                              AND i.is_active = TRUE
+                              AND i.dhan_security_id = %s
+                            ORDER BY i.id
+                            """,
+                            (exchange, str(dhan_security_id)),
+                        )
+                    else:
+                        cur.execute(
+                            """
+                            SELECT i.id
+                            FROM instruments i
+                            JOIN exchanges e ON e.id = i.exchange_id
+                            JOIN indices ix ON ix.instrument_id = i.id
+                            WHERE e.exchange_code = %s
+                              AND i.instrument_type = 'INDEX'
+                              AND i.is_active = TRUE
+                              AND (
+                                regexp_replace(lower(COALESCE(i.ticker, '')), '[^a-z0-9]', '', 'g') = %s
+                                OR regexp_replace(lower(COALESCE(i.instrument_name, '')), '[^a-z0-9]', '', 'g') = %s
+                              )
+                            ORDER BY i.id
+                            """,
+                            (exchange, normalized_ticker, normalized_ticker),
+                        )
+                else:
+                    cur.execute(
+                        """
+                        SELECT i.id
+                        FROM instruments i
+                        JOIN exchanges e ON e.id = i.exchange_id
+                        WHERE e.exchange_code = %s
+                          AND i.instrument_type = %s
+                          AND i.is_active = TRUE
+                          AND (
+                            UPPER(i.ticker) = UPPER(%s)
+                            OR regexp_replace(lower(COALESCE(i.ticker, '')), '[^a-z0-9]', '', 'g') = %s
+                            OR regexp_replace(lower(COALESCE(i.instrument_name, '')), '[^a-z0-9]', '', 'g') = %s
+                          )
+                        ORDER BY i.id
+                        """,
+                        (exchange, instrument_type, str(ticker).strip(), normalized_ticker, normalized_ticker),
+                    )
 
-            if not matches:
-                return 0
+                matches = cur.fetchall()
+                if not matches:
+                    return 0
+                if len(matches) > 1:
+                    raise ValueError(
+                        f"Multiple canonical instruments match {ticker} ({exchange}, {instrument_type}): "
+                        f"{[row[0] for row in matches]}"
+                    )
 
-            if len(matches) > 1:
-                raise ValueError(
-                    f"Multiple database instruments match "
-                    f"{ticker} ({exchange}, {instrument_type}): "
-                    f"{[row[0] for row in matches]}"
+                instrument_id = matches[0][0]
+                cur.execute(
+                    f"""
+                    SELECT COUNT(*)
+                    FROM \"{table}\"
+                    WHERE instrument_id = %s
+                      AND candle_time >= %s
+                      AND candle_time < (%s::date + INTERVAL '1 day')
+                    """,
+                    (instrument_id, start_date, end_date),
                 )
-
-            instrument_id = matches[0][0]
-            cur.execute(
-                f"""
-                SELECT COUNT(*)
-                FROM "{table}"
-                WHERE instrument_id = %s
-                  AND candle_time >= %s
-                  AND candle_time < (%s::date + INTERVAL '1 day')
-                """,
-                (instrument_id, start_date, end_date),
-            )
-            return int(cur.fetchone()[0] or 0)
+                return int(cur.fetchone()[0] or 0)
     finally:
         conn.close()
 

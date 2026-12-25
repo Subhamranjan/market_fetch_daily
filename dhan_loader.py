@@ -644,6 +644,7 @@ def fetch_intraday(
     end,
     exchange="NSE",
     skip_existing=None,
+    security_id_value=None,
 ):
 
     interval = str(interval)
@@ -654,7 +655,7 @@ def fetch_intraday(
             f"Unsupported intraday interval: {interval}"
         )
 
-    sid = security_id(ticker, exchange)
+    sid = str(security_id_value) if security_id_value is not None else security_id(ticker, exchange)
 
     exchange_segment = f"{exchange}_EQ"
 
@@ -723,6 +724,7 @@ def fetch_index_intraday(
     start,
     end,
     skip_existing=None,
+    security_id_value=None,
 ):
 
     interval = str(interval)
@@ -733,7 +735,7 @@ def fetch_index_intraday(
             f"Unsupported index interval: {interval}"
         )
 
-    sid = security_id(ticker, "NSE")
+    sid = str(security_id_value) if security_id_value is not None else security_id(ticker, "NSE")
 
     frames = []
 
@@ -802,56 +804,22 @@ def fetch_commodity(
     end,
     skip_existing=None,
 ):
-    interval = str(interval).strip().lower()
 
-    # --------------------------------------------------------
-    # DAILY DATA — use Dhan historical endpoint
-    # --------------------------------------------------------
-
-    if interval in ("1d", "d", "day", "daily"):
-
-        if skip_existing and skip_existing(
-            pd.Timestamp(start).date(),
-            pd.Timestamp(end).date()
-        ):
-            print(f"{start} to {end}: SKIPPED — already in PostgreSQL")
-            return _combine_frames([])
-
-        body = {
-            "securityId": str(security_id_value),
-            "exchangeSegment": "MCX_COMM",
-            "instrument": "FUTCOM",
-            "expiryCode": 1,
-            "oi": True,
-            "fromDate": str(start),
-            "toDate": (
-                pd.Timestamp(end).date() + timedelta(days=1)
-            ).strftime("%Y-%m-%d"),
-        }
-
-        print(
-            f"\nDownloading COMMODITY DAILY {ticker} | "
-            f"{start} to {end}"
-        )
-
-        payload = _post(HIST_URL, body)
-        return _frame(payload)
-
-    # --------------------------------------------------------
-    # INTRADAY DATA
-    # --------------------------------------------------------
-
-    interval = interval.replace("m", "")
+    interval = str(interval)
 
     if interval not in INTRADAY_INTERVALS:
+
         raise DhanError(
             f"Unsupported commodity interval: {interval}"
         )
 
     sid = str(security_id_value)
+
     frames = []
 
-    chunks = list(_date_chunks(start, end))
+    chunks = list(
+        _date_chunks(start, end)
+    )
 
     print(
         f"\nDownloading COMMODITY {ticker} | "
@@ -865,11 +833,7 @@ def fetch_commodity(
     ):
 
         if skip_existing and skip_existing(chunk_start, chunk_end):
-            print(
-                f"[{index}/{len(chunks)}] "
-                f"{chunk_start} to {chunk_end}: "
-                "SKIPPED — already in PostgreSQL"
-            )
+            print(f"[{index}/{len(chunks)}] {chunk_start} to {chunk_end}: SKIPPED — already in PostgreSQL")
             continue
 
         body = {
@@ -878,8 +842,14 @@ def fetch_commodity(
             "instrument": "FUTCOM",
             "interval": interval,
             "oi": True,
-            "fromDate": f"{chunk_start} 09:00:00",
-            "toDate": f"{chunk_end} 23:30:00",
+
+            "fromDate": (
+                f"{chunk_start} 09:00:00"
+            ),
+
+            "toDate": (
+                f"{chunk_end} 23:30:00"
+            ),
         }
 
         print(
@@ -887,13 +857,19 @@ def fetch_commodity(
             f"{chunk_start} to {chunk_end}"
         )
 
-        payload = _post(INTRA_URL, body)
+        payload = _post(
+            INTRA_URL,
+            body,
+        )
+
         frame = _frame(payload)
 
         if not frame.empty:
             frames.append(frame)
 
     return _combine_frames(frames)
+
+
 # ============================================================
 # FETCH EQUITY DAILY
 # ============================================================
@@ -904,13 +880,14 @@ def fetch_daily(
     end,
     exchange="NSE",
     skip_existing=None,
+    security_id_value=None,
 ):
 
     if skip_existing and skip_existing(pd.Timestamp(start).date(), pd.Timestamp(end).date()):
         print(f"{start} to {end}: SKIPPED — already in PostgreSQL")
         return _combine_frames([])
 
-    sid = security_id(ticker, exchange)
+    sid = str(security_id_value) if security_id_value is not None else security_id(ticker, exchange)
 
     body = {
         "securityId": sid,
@@ -948,9 +925,10 @@ def fetch_index_daily(
     ticker,
     start,
     end,
+    security_id_value=None,
 ):
 
-    sid = security_id(ticker, "NSE")
+    sid = str(security_id_value) if security_id_value is not None else security_id(ticker, "NSE")
 
     body = {
         "securityId": sid,

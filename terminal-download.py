@@ -66,16 +66,6 @@ NSE_REQUIRED_HEADERS = {
     "p/e", "p/b", "div yield",
 }
 
-INSTRUMENT_ALIASES = {
-    "NIFTYMID50": "NIFTY MIDCAP 50",
-    "NIFTY_MIDCAP_50": "NIFTY MIDCAP 50",
-    "NIFTY MIDCAP 50": "NIFTY MIDCAP 50",
-}
-
-def normalize_instrument_name(name):
-    cleaned = name.strip().upper()
-
-    return INSTRUMENT_ALIASES.get(cleaned, name.strip())
 
 class QuitSession(Exception):
     pass
@@ -130,13 +120,17 @@ def stock_options(exchange):
         rows = rows[rows["SEM_SERIES"].astype(str).str.upper() == "EQ"]
 
     rows["symbol"] = rows["SEM_TRADING_SYMBOL"].astype(str).str.strip().str.upper()
+    rows["security_id"] = (
+        rows["SEM_SMST_SECURITY_ID"].astype(str).str.replace(r"\.0$", "", regex=True)
+    )
     if "SEM_CUSTOM_SYMBOL" in rows.columns:
         rows["name"] = rows["SEM_CUSTOM_SYMBOL"].fillna("").astype(str).str.strip()
     else:
         rows["name"] = ""
     rows.loc[rows["name"].isin(["", "nan", "None"]), "name"] = rows["symbol"]
     rows = rows[rows["symbol"].ne("") & ~rows["symbol"].str.lower().eq("nan")]
-    return rows.drop_duplicates("symbol").sort_values(["name", "symbol"])
+    rows = rows[rows["security_id"].ne("") & ~rows["security_id"].str.lower().eq("nan")]
+    return rows.drop_duplicates("security_id").sort_values(["name", "symbol"])
 
 
 def choose_stock(exchange):
@@ -175,7 +169,8 @@ def choose_stock(exchange):
             return {
                 "ticker": row["symbol"],
                 "name": row["name"],
-                "provider_symbol": str(row["SEM_SMST_SECURITY_ID"]).split(".")[0],
+                "provider_symbol": None,
+                "dhan_security_id": str(row["security_id"]),
             }
         print("Invalid selection.")
 
@@ -242,7 +237,8 @@ def choose_index():
             return {
                 "ticker": row["index_name"],
                 "name": row["index_name"],
-                "provider_symbol": row["security_id"],
+                "provider_symbol": None,
+                "dhan_security_id": str(row["security_id"]),
             }
         print("Invalid selection.")
 
@@ -324,6 +320,7 @@ def choose_commodity():
                 "ticker": row["symbol"],
                 "name": row["name"] or row["symbol"],
                 "provider_symbol": row["security_id"],
+                "dhan_security_id": str(row["security_id"]),
                 "expiry": row["expiry"],
             }
         print("Invalid selection.")
@@ -405,41 +402,58 @@ def make_candle_frame(df, interval, include_oi=False):
 
 
 def download_frame(kind, instrument, exchange, interval, start, end):
+    dhan_id = instrument.get("dhan_security_id")
+
     if kind == "stock":
         if interval == "1d":
-            df = dhan.fetch_daily(instrument["ticker"], start, end, exchange)
+            df = dhan.fetch_daily(
+                instrument["ticker"], start, end, exchange,
+                security_id_value=dhan_id,
+            )
         else:
-            df = dhan.fetch_intraday(instrument["ticker"], interval, start, end, exchange)
+            df = dhan.fetch_intraday(
+                instrument["ticker"], interval, start, end, exchange,
+                security_id_value=dhan_id,
+            )
         job = {
             "kind": "stock", "ticker": instrument["ticker"], "exchange": exchange,
-            "timeframe": interval, "provider_symbol": instrument["provider_symbol"],
+            "timeframe": interval, "provider_symbol": instrument.get("provider_symbol"),
             "instrument_name": instrument["name"],
+            "dhan_security_id": dhan_id,
         }
         return make_candle_frame(df, interval), job
 
     if kind == "index":
+        if dhan_id is None:
+            raise ValueError(f"Missing Dhan security ID for index {instrument['ticker']}")
         if interval == "1d":
-            df = dhan.fetch_index_daily(instrument["ticker"], start, end)
+            df = dhan.fetch_index_daily(
+                instrument["ticker"], start, end, security_id_value=dhan_id
+            )
         else:
-            df = dhan.fetch_index_intraday(instrument["ticker"], interval, start, end)
+            df = dhan.fetch_index_intraday(
+                instrument["ticker"], interval, start, end,
+                security_id_value=dhan_id,
+            )
         job = {
             "kind": "index", "ticker": instrument["ticker"], "exchange": "NSE",
-            "timeframe": interval, "provider_symbol": instrument["provider_symbol"],
+            "timeframe": interval, "provider_symbol": instrument.get("provider_symbol"),
             "instrument_name": instrument["name"],
+            "dhan_security_id": dhan_id,
         }
         return make_candle_frame(df, interval), job
 
     if kind == "commodity":
-        # Correct argument order for dhan_loader.fetch_commodity:
-        # ticker, security_id_value, interval, start, end
+        # Commodity API still accepts the explicit Dhan ID as security_id_value.
         df = dhan.fetch_commodity(
-            instrument["ticker"], instrument["provider_symbol"],
+            instrument["ticker"], dhan_id or instrument["provider_symbol"],
             interval, start, end,
         )
         job = {
             "kind": "commodity", "ticker": instrument["ticker"], "exchange": "MCX",
-            "timeframe": interval, "provider_symbol": instrument["provider_symbol"],
+            "timeframe": interval, "provider_symbol": instrument.get("provider_symbol"),
             "instrument_name": instrument["name"],
+            "dhan_security_id": dhan_id or instrument.get("provider_symbol"),
         }
         return make_candle_frame(df, interval, include_oi=True), job
 
@@ -462,135 +476,71 @@ def frame_to_upload_job(frame, job_info):
     job["rows"] = frame.astype(object).where(pd.notna(frame), None).values.tolist()
     return job
 
-def normalize_search_name(value):
-    """Normalize names for matching, ignoring spaces and punctuation."""
-    return re.sub(
-        r"[^a-z0-9]",
-        "",
-        str(value or "").casefold()
-    )
-
-
 def resolve_instrument_names(kind, exchange, raw_names):
-    """Resolve instruments using multiple Dhan master columns."""
-
+    """Resolve comma-separated names/tickers against the Dhan instrument master."""
     if kind == "stock":
         rows = stock_options(exchange)
-        search_columns = ["symbol", "name"]
-
+        symbol_col, name_col = "symbol", "name"
     elif kind == "index":
         rows = index_options()
-        search_columns = [
-            "index_name",
-            "SEM_CUSTOM_SYMBOL",
-            "SEM_TRADING_SYMBOL",
-            "SM_SYMBOL_NAME",
-        ]
-
+        symbol_col, name_col = "index_name", "index_name"
     elif kind == "commodity":
         rows = commodity_options()
-        search_columns = ["symbol", "name"]
-
+        symbol_col, name_col = "symbol", "name"
     else:
         raise ValueError(f"Unknown instrument type: {kind}")
-
-    # Keep only columns that actually exist.
-    search_columns = [
-        col for col in search_columns if col in rows.columns
-    ]
 
     instruments = []
     seen = set()
 
     for raw in raw_names:
-
-        original_query = raw.strip()
-
-        if not original_query:
+        query = raw.strip()
+        if not query:
             continue
 
-        query = normalize_search_name(original_query)
+        exact = rows[
+            rows[symbol_col].astype(str).str.casefold().eq(query.casefold())
+            | rows[name_col].astype(str).str.casefold().eq(query.casefold())
+        ]
 
-        # --------------------------------------------------
-        # EXACT MATCH
-        # --------------------------------------------------
-
-        exact_mask = pd.Series(False, index=rows.index)
-
-        for col in search_columns:
-            exact_mask |= rows[col].apply(
-                normalize_search_name
-            ).eq(query)
-
-        matches = rows[exact_mask]
-
-        # --------------------------------------------------
-        # PARTIAL MATCH
-        # --------------------------------------------------
-
-        if matches.empty:
-
-            partial_mask = pd.Series(False, index=rows.index)
-
-            for col in search_columns:
-                partial_mask |= rows[col].apply(
-                    normalize_search_name
-                ).str.contains(query, regex=False, na=False)
-
-            matches = rows[partial_mask]
-
-        # --------------------------------------------------
-        # RESULT VALIDATION
-        # --------------------------------------------------
-
-        if matches.empty:
-            print(f"NOT FOUND: {original_query}")
-            continue
-
-        # Avoid duplicate matches for the same Dhan security ID.
-        matches = matches.drop_duplicates("security_id")
-
-        if len(matches) > 1:
-
-            print(
-                f"\nAMBIGUOUS: '{original_query}' "
-                "matches multiple instruments:"
-            )
-
-            for _, row in matches.head(20).iterrows():
-                print(
-                    f"  {row.get('index_name', row.get('name', ''))} "
-                    f"({row.get('SEM_TRADING_SYMBOL', row.get('symbol', ''))})"
-                )
-
-            print("Enter a more specific instrument name.")
-            continue
-
-        match = matches.iloc[0]
-
-        # --------------------------------------------------
-        # EXTRACT INSTRUMENT INFORMATION
-        # --------------------------------------------------
-
-        if kind == "index":
-
-            # Use Dhan's custom display name.
-            ticker = str(match["index_name"]).strip()
-            name = ticker
-            provider_symbol = str(match["security_id"]).split(".")[0]
-
+        if len(exact) == 1:
+            match = exact.iloc[0]
         else:
+            matches = rows[
+                rows[symbol_col].astype(str).str.contains(
+                    query, case=False, na=False, regex=False
+                )
+                | rows[name_col].astype(str).str.contains(
+                    query, case=False, na=False, regex=False
+                )
+            ]
 
-            ticker = str(match["symbol"]).strip()
-            name = str(match["name"]).strip() or ticker
+            if matches.empty:
+                print(f"NOT FOUND: {query}")
+                continue
+            if len(matches) > 1:
+                print(f"\nAMBIGUOUS: '{query}' matches multiple instruments:")
+                for _, row in matches.head(20).iterrows():
+                    print(f"  {row[name_col]} ({row[symbol_col]})")
+                print("Enter the exact ticker/name instead; this item was skipped.")
+                continue
+            match = matches.iloc[0]
 
-            provider_symbol = str(
-                match["SEM_SMST_SECURITY_ID"]
-            ).split(".")[0]
+        ticker = str(match[symbol_col]).strip()
+        if kind == "index":
+            name = ticker
+            dhan_security_id = str(match["security_id"]).split(".")[0]
+            provider_symbol = None
+        elif kind == "stock":
+            name = str(match[name_col]).strip() or ticker
+            dhan_security_id = str(match["security_id"]).split(".")[0]
+            provider_symbol = None
+        else:
+            name = str(match[name_col]).strip() or ticker
+            dhan_security_id = str(match["security_id"]).split(".")[0]
+            provider_symbol = dhan_security_id
 
-        # Prevent duplicate instruments.
-        key = (ticker.casefold(), provider_symbol)
-
+        key = (ticker.casefold(), dhan_security_id)
         if key in seen:
             print(f"SKIPPED duplicate: {ticker}")
             continue
@@ -599,18 +549,14 @@ def resolve_instrument_names(kind, exchange, raw_names):
             "ticker": ticker,
             "name": name,
             "provider_symbol": provider_symbol,
+            "dhan_security_id": dhan_security_id,
         }
-
         if kind == "commodity" and "expiry" in match.index:
             item["expiry"] = str(match["expiry"])
 
         instruments.append(item)
         seen.add(key)
-
-        print(
-            f"Resolved: {name} "
-            f"({ticker}) [Security ID: {provider_symbol}]"
-        )
+        print(f"Resolved: {name} ({ticker})")
 
     return instruments
 
@@ -687,8 +633,8 @@ def add_instruments(kind, exchange, first):
         else:
             item = choose_commodity()
 
-        key = (item["ticker"].upper(), item["provider_symbol"])
-        if any((x["ticker"].upper(), x["provider_symbol"]) == key for x in instruments):
+        key = (item["ticker"].upper(), item.get("dhan_security_id"))
+        if any((x["ticker"].upper(), x.get("dhan_security_id")) == key for x in instruments):
             print("Instrument already selected.")
             continue
         instruments.append(item)
@@ -961,17 +907,18 @@ def upload_nse_archives():
                     ADD COLUMN IF NOT EXISTS div_yield NUMERIC
                 """)
                 cur.execute("""
-                    SELECT i.id, i.ticker, i.instrument_name, i.provider_symbol
+                    SELECT i.id, i.ticker, i.instrument_name
                     FROM instruments i
                     JOIN exchanges e ON e.id = i.exchange_id
+                    JOIN indices ix ON ix.instrument_id = i.id
                     WHERE e.exchange_code = 'NSE'
                       AND i.instrument_type = 'INDEX'
                       AND i.is_active = TRUE
                 """)
                 records = cur.fetchall()
                 lookup = {}
-                for iid, ticker, name, provider in records:
-                    for value in (ticker, name, provider):
+                for iid, ticker, name in records:
+                    for value in (ticker, name):
                         key = _norm_index_name(value)
                         if key:
                             lookup.setdefault(key, set()).add(iid)
