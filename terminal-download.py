@@ -177,33 +177,79 @@ def choose_stock(exchange):
 
 def index_options():
     df = get_master_frame()
-    required = {"SEM_SEGMENT", "SEM_SMST_SECURITY_ID"}
+
+    required = {
+        "SEM_SEGMENT",
+        "SEM_SMST_SECURITY_ID",
+        "SEM_CUSTOM_SYMBOL",
+        "SEM_TRADING_SYMBOL",
+        "SM_SYMBOL_NAME",
+    }
     missing = required - set(df.columns)
     if missing:
-        raise RuntimeError("Dhan master missing columns: " + ", ".join(sorted(missing)))
+        raise RuntimeError(
+            "Dhan master missing columns: " + ", ".join(sorted(missing))
+        )
 
-    rows = df[df["SEM_SEGMENT"].astype(str).str.upper() == "I"].copy()
-    name_columns = [
-        col for col in ("SEM_CUSTOM_SYMBOL", "SEM_TRADING_SYMBOL", "SM_SYMBOL_NAME")
-        if col in rows.columns
-    ]
-    if not name_columns:
-        raise RuntimeError("No index-name column found in Dhan instrument master.")
+    # Only actual index instruments. Excludes ETFs and other securities.
+    rows = df[
+        df["SEM_SEGMENT"].astype(str).str.strip().str.upper() == "I"
+    ].copy()
 
-    rows["index_name"] = ""
-    for col in name_columns:
-        values = rows[col].fillna("").astype(str).str.strip()
-        rows.loc[rows["index_name"].eq(""), "index_name"] = values
+    # Keep all three names separately.
+    for col in (
+        "SEM_CUSTOM_SYMBOL",
+        "SEM_TRADING_SYMBOL",
+        "SM_SYMBOL_NAME",
+    ):
+        rows[col] = rows[col].fillna("").astype(str).str.strip()
 
     rows["security_id"] = (
-        rows["SEM_SMST_SECURITY_ID"].astype(str).str.replace(r"\.0$", "", regex=True)
+        rows["SEM_SMST_SECURITY_ID"]
+        .astype(str)
+        .str.replace(r"\.0$", "", regex=True)
+        .str.strip()
     )
+
+    # Human-readable name.
+    rows["index_name"] = rows["SEM_CUSTOM_SYMBOL"]
+
+    rows.loc[
+        rows["index_name"].eq(""),
+        "index_name"
+    ] = rows["SEM_TRADING_SYMBOL"]
+
+    rows.loc[
+        rows["index_name"].eq(""),
+        "index_name"
+    ] = rows["SM_SYMBOL_NAME"]
+
+    # Trading symbol used as the download ticker.
+    rows["symbol"] = rows["SEM_TRADING_SYMBOL"]
+
+    rows.loc[
+        rows["symbol"].eq(""),
+        "symbol"
+    ] = rows["SM_SYMBOL_NAME"]
+
+    # Combined aliases for searching.
+    rows["search_names"] = (
+        rows["SEM_CUSTOM_SYMBOL"] + " "
+        + rows["SEM_TRADING_SYMBOL"] + " "
+        + rows["SM_SYMBOL_NAME"]
+    )
+
     rows = rows[
-        rows["index_name"].ne("")
-        & ~rows["index_name"].str.lower().isin(["nan", "none"])
-        & rows["security_id"].ne("")
+        rows["security_id"].ne("")
+        & ~rows["security_id"].str.lower().isin(["nan", "none"])
+        & rows["index_name"].ne("")
+        & rows["symbol"].ne("")
     ]
-    return rows.drop_duplicates("security_id").sort_values("index_name")
+
+    # One record per Dhan security ID.
+    rows = rows.drop_duplicates("security_id")
+
+    return rows.sort_values("index_name").reset_index(drop=True)
 
 
 def choose_index():
@@ -477,70 +523,154 @@ def frame_to_upload_job(frame, job_info):
     return job
 
 def resolve_instrument_names(kind, exchange, raw_names):
-    """Resolve comma-separated names/tickers against the Dhan instrument master."""
+    """Resolve comma-separated names/tickers against the Dhan master."""
+
     if kind == "stock":
         rows = stock_options(exchange)
         symbol_col, name_col = "symbol", "name"
+
     elif kind == "index":
         rows = index_options()
-        symbol_col, name_col = "index_name", "index_name"
+        symbol_col, name_col = "symbol", "index_name"
+
     elif kind == "commodity":
         rows = commodity_options()
         symbol_col, name_col = "symbol", "name"
+
     else:
         raise ValueError(f"Unknown instrument type: {kind}")
+
+    def normalize(value):
+        return re.sub(r"[^a-z0-9]", "", str(value).lower())
 
     instruments = []
     seen = set()
 
     for raw in raw_names:
         query = raw.strip()
+
         if not query:
             continue
 
-        exact = rows[
-            rows[symbol_col].astype(str).str.casefold().eq(query.casefold())
-            | rows[name_col].astype(str).str.casefold().eq(query.casefold())
-        ]
-
-        if len(exact) == 1:
-            match = exact.iloc[0]
-        else:
-            matches = rows[
-                rows[symbol_col].astype(str).str.contains(
-                    query, case=False, na=False, regex=False
-                )
-                | rows[name_col].astype(str).str.contains(
-                    query, case=False, na=False, regex=False
-                )
+        if kind == "index":
+            # Search all three Dhan index identifiers.
+            alias_columns = [
+                "SEM_CUSTOM_SYMBOL",
+                "SEM_TRADING_SYMBOL",
+                "SM_SYMBOL_NAME",
             ]
 
-            if matches.empty:
-                print(f"NOT FOUND: {query}")
-                continue
-            if len(matches) > 1:
-                print(f"\nAMBIGUOUS: '{query}' matches multiple instruments:")
-                for _, row in matches.head(20).iterrows():
-                    print(f"  {row[name_col]} ({row[symbol_col]})")
-                print("Enter the exact ticker/name instead; this item was skipped.")
-                continue
-            match = matches.iloc[0]
+            normalized_query = normalize(query)
 
-        ticker = str(match[symbol_col]).strip()
-        if kind == "index":
-            name = ticker
-            dhan_security_id = str(match["security_id"]).split(".")[0]
+            exact_mask = pd.Series(False, index=rows.index)
+
+            for col in alias_columns:
+                exact_mask |= rows[col].map(normalize).eq(normalized_query)
+
+            exact = rows[exact_mask]
+
+            if len(exact) == 1:
+                match = exact.iloc[0]
+
+            elif len(exact) > 1:
+                unique = exact.drop_duplicates("security_id")
+
+                if len(unique) == 1:
+                    match = unique.iloc[0]
+                else:
+                    print(f"AMBIGUOUS: {query}")
+                    for _, row in unique.iterrows():
+                        print(
+                            f"  {row['index_name']} | "
+                            f"{row['symbol']} | "
+                            f"Dhan ID: {row['security_id']}"
+                        )
+                    continue
+
+            else:
+                # Try partial matching against all three identifiers.
+                partial_mask = pd.Series(False, index=rows.index)
+
+                for col in alias_columns:
+                    partial_mask |= rows[col].str.contains(
+                        query,
+                        case=False,
+                        na=False,
+                        regex=False,
+                    )
+
+                matches = rows[partial_mask].drop_duplicates("security_id")
+
+                if matches.empty:
+                    print(f"NOT FOUND: {query}")
+                    continue
+
+                if len(matches) > 1:
+                    print(f"\nAMBIGUOUS: '{query}' matches multiple indices:")
+
+                    for _, row in matches.head(20).iterrows():
+                        print(
+                            f"  {row['index_name']} | "
+                            f"{row['symbol']} | "
+                            f"Dhan ID: {row['security_id']}"
+                        )
+
+                    print("Enter an exact index name or ticker.")
+                    continue
+
+                match = matches.iloc[0]
+
+            ticker = str(match["symbol"]).strip()
+            name = str(match["index_name"]).strip()
+            dhan_security_id = str(match["security_id"]).strip()
             provider_symbol = None
-        elif kind == "stock":
-            name = str(match[name_col]).strip() or ticker
-            dhan_security_id = str(match["security_id"]).split(".")[0]
-            provider_symbol = None
+
         else:
-            name = str(match[name_col]).strip() or ticker
+            exact = rows[
+                rows[symbol_col].astype(str).str.casefold().eq(query.casefold())
+                | rows[name_col].astype(str).str.casefold().eq(query.casefold())
+            ]
+
+            if len(exact) == 1:
+                match = exact.iloc[0]
+
+            else:
+                matches = rows[
+                    rows[symbol_col].astype(str).str.contains(
+                        query, case=False, na=False, regex=False
+                    )
+                    | rows[name_col].astype(str).str.contains(
+                        query, case=False, na=False, regex=False
+                    )
+                ]
+
+                if matches.empty:
+                    print(f"NOT FOUND: {query}")
+                    continue
+
+                if len(matches) > 1:
+                    print(f"\nAMBIGUOUS: '{query}' matches multiple instruments:")
+
+                    for _, row in matches.head(20).iterrows():
+                        print(f"  {row[name_col]} ({row[symbol_col]})")
+
+                    print("Enter the exact ticker/name instead.")
+                    continue
+
+                match = matches.iloc[0]
+
+            ticker = str(match[symbol_col]).strip()
             dhan_security_id = str(match["security_id"]).split(".")[0]
-            provider_symbol = dhan_security_id
+
+            if kind == "stock":
+                name = str(match[name_col]).strip() or ticker
+                provider_symbol = None
+            else:
+                name = str(match[name_col]).strip() or ticker
+                provider_symbol = dhan_security_id
 
         key = (ticker.casefold(), dhan_security_id)
+
         if key in seen:
             print(f"SKIPPED duplicate: {ticker}")
             continue
@@ -551,12 +681,17 @@ def resolve_instrument_names(kind, exchange, raw_names):
             "provider_symbol": provider_symbol,
             "dhan_security_id": dhan_security_id,
         }
+
         if kind == "commodity" and "expiry" in match.index:
             item["expiry"] = str(match["expiry"])
 
         instruments.append(item)
         seen.add(key)
-        print(f"Resolved: {name} ({ticker})")
+
+        print(
+            f"Resolved: {name} ({ticker}) "
+            f"[Dhan ID: {dhan_security_id}]"
+        )
 
     return instruments
 
