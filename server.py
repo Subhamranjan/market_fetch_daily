@@ -323,21 +323,18 @@ def _store_candles(
 
         ticker_key = normalize(ticker)
         name_key = normalize(instrument_name)
+        provider_key = normalize(provider_symbol or ticker)
 
+        # Prefer the dedicated Dhan ID. If this canonical row has not been
+        # assigned that ID, fall back to exact provider/ticker/name aliases.
+        matches = []
         if dhan_security_id is not None:
-            # Dhan download: resolve directly to the canonical instrument
-            # using its dedicated Dhan security ID.
             cur.execute(
                 """
-                SELECT
-                    i.id,
-                    i.ticker,
-                    i.instrument_name,
-                    i.provider_symbol,
-                    i.dhan_security_id
+                SELECT i.id, i.ticker, i.instrument_name,
+                       i.provider_symbol, i.dhan_security_id
                 FROM instruments i
-                JOIN indices ix
-                    ON ix.instrument_id = i.id
+                JOIN indices ix ON ix.instrument_id = i.id
                 WHERE i.exchange_id = %s
                   AND i.instrument_type = 'INDEX'
                   AND i.is_active = TRUE
@@ -346,51 +343,41 @@ def _store_candles(
                 """,
                 (exid, str(dhan_security_id)),
             )
+            matches = cur.fetchall()
 
-        else:
-            # NSE daily archive: it has an index name, not a Dhan ID.
-            # Search only canonical instruments registered in indices.
+        if not matches:
             cur.execute(
                 """
-                SELECT
-                    i.id,
-                    i.ticker,
-                    i.instrument_name,
-                    i.provider_symbol,
-                    i.dhan_security_id
+                SELECT i.id, i.ticker, i.instrument_name,
+                       i.provider_symbol, i.dhan_security_id
                 FROM instruments i
-                JOIN indices ix
-                    ON ix.instrument_id = i.id
+                JOIN indices ix ON ix.instrument_id = i.id
                 WHERE i.exchange_id = %s
                   AND i.instrument_type = 'INDEX'
                   AND i.is_active = TRUE
                   AND (
-                        (
-                            %s <> ''
-                            AND regexp_replace(
-                                lower(COALESCE(i.ticker, '')),
-                                '[^a-z0-9]', '', 'g'
-                            ) = %s
-                        )
-                        OR
-                        (
-                            %s <> ''
-                            AND regexp_replace(
-                                lower(COALESCE(i.instrument_name, '')),
-                                '[^a-z0-9]', '', 'g'
-                            ) = %s
-                        )
+                    (%s <> '' AND regexp_replace(lower(COALESCE(i.provider_symbol, '')), '[^a-z0-9]', '', 'g') = %s)
+                    OR (%s <> '' AND regexp_replace(lower(COALESCE(i.ticker, '')), '[^a-z0-9]', '', 'g') = %s)
+                    OR (%s <> '' AND regexp_replace(lower(COALESCE(i.instrument_name, '')), '[^a-z0-9]', '', 'g') = %s)
                   )
-                ORDER BY i.id
+                ORDER BY
+                  CASE
+                    WHEN %s <> '' AND regexp_replace(lower(COALESCE(i.provider_symbol, '')), '[^a-z0-9]', '', 'g') = %s THEN 0
+                    WHEN %s <> '' AND regexp_replace(lower(COALESCE(i.ticker, '')), '[^a-z0-9]', '', 'g') = %s THEN 1
+                    ELSE 2
+                  END,
+                  i.id
                 """,
                 (
                     exid,
+                    provider_key, provider_key,
                     ticker_key, ticker_key,
                     name_key, name_key,
+                    provider_key, provider_key,
+                    ticker_key, ticker_key,
                 ),
             )
-
-        matches = cur.fetchall()
+            matches = cur.fetchall()
 
         if not matches:
             raise ValueError(
@@ -994,12 +981,10 @@ def count_existing_candles(
     start_date,
     end_date,
     dhan_security_id=None,
+    provider_symbol=None,
+    instrument_name=None,
 ):
-    """Count candles for a selected instrument without ambiguous index aliases.
-
-    Index lookups are restricted to canonical rows registered in ``indices``.
-    When the caller has a Dhan security ID, it is the authoritative key.
-    """
+    """Count candles using canonical index IDs and exact instrument aliases."""
     exchange = str(exchange).strip().upper()
     timeframe = normalize_timeframe(timeframe)
     kind = str(kind).strip().lower()
@@ -1019,12 +1004,16 @@ def count_existing_candles(
     if not table:
         raise ValueError(f"Unsupported timeframe: {timeframe}")
 
-    normalized_ticker = re.sub(r"[^a-z0-9]", "", str(ticker).strip().lower())
+    normalize = lambda value: re.sub(r"[^a-z0-9]", "", str(value or "").strip().lower())
+    normalized_ticker = normalize(ticker)
+    normalized_provider = normalize(provider_symbol or ticker)
+    normalized_name = normalize(instrument_name)
     conn = psycopg2.connect(**DB)
     try:
         with conn:
             with conn.cursor() as cur:
                 if kind == "index":
+                    matches = []
                     if dhan_security_id is not None:
                         cur.execute(
                             """
@@ -1040,7 +1029,9 @@ def count_existing_candles(
                             """,
                             (exchange, str(dhan_security_id)),
                         )
-                    else:
+                        matches = cur.fetchall()
+
+                    if not matches:
                         cur.execute(
                             """
                             SELECT i.id
@@ -1051,13 +1042,28 @@ def count_existing_candles(
                               AND i.instrument_type = 'INDEX'
                               AND i.is_active = TRUE
                               AND (
-                                regexp_replace(lower(COALESCE(i.ticker, '')), '[^a-z0-9]', '', 'g') = %s
-                                OR regexp_replace(lower(COALESCE(i.instrument_name, '')), '[^a-z0-9]', '', 'g') = %s
+                                (%s <> '' AND regexp_replace(lower(COALESCE(i.provider_symbol, '')), '[^a-z0-9]', '', 'g') = %s)
+                                OR (%s <> '' AND regexp_replace(lower(COALESCE(i.ticker, '')), '[^a-z0-9]', '', 'g') = %s)
+                                OR (%s <> '' AND regexp_replace(lower(COALESCE(i.instrument_name, '')), '[^a-z0-9]', '', 'g') = %s)
                               )
-                            ORDER BY i.id
+                            ORDER BY
+                              CASE
+                                WHEN %s <> '' AND regexp_replace(lower(COALESCE(i.provider_symbol, '')), '[^a-z0-9]', '', 'g') = %s THEN 0
+                                WHEN %s <> '' AND regexp_replace(lower(COALESCE(i.ticker, '')), '[^a-z0-9]', '', 'g') = %s THEN 1
+                                ELSE 2
+                              END,
+                              i.id
                             """,
-                            (exchange, normalized_ticker, normalized_ticker),
+                            (
+                                exchange,
+                                normalized_provider, normalized_provider,
+                                normalized_ticker, normalized_ticker,
+                                normalized_name, normalized_name,
+                                normalized_provider, normalized_provider,
+                                normalized_ticker, normalized_ticker,
+                            ),
                         )
+                        matches = cur.fetchall()
                 else:
                     cur.execute(
                         """
@@ -1077,7 +1083,8 @@ def count_existing_candles(
                         (exchange, instrument_type, str(ticker).strip(), normalized_ticker, normalized_ticker),
                     )
 
-                matches = cur.fetchall()
+                if kind != "index":
+                    matches = cur.fetchall()
                 if not matches:
                     return 0
                 if len(matches) > 1:
