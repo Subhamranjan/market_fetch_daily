@@ -27,6 +27,52 @@ def sql_value(value):
     return "'" + value.replace("'", "''") + "'"
 
 
+# --------------------------------------------------
+# NORMALIZE INSTRUMENT TYPE
+# --------------------------------------------------
+
+def normalize_instrument_type(row):
+
+    segment = str(row["SEM_SEGMENT"]).upper().strip()
+
+    instrument = str(
+        row["SEM_INSTRUMENT_NAME"]
+    ).upper().strip()
+
+    exchange_type = str(
+        row["SEM_EXCH_INSTRUMENT_TYPE"]
+    ).upper().strip()
+
+    # NSE / BSE indices
+    if segment == "I":
+        return "INDEX"
+
+    # Commodity instruments
+    if segment == "M":
+        return "COMMODITY"
+
+    # Currency instruments
+    if segment == "C":
+        return "CURRENCY"
+
+    # Equity and stock derivatives
+    if segment == "E":
+        return "EQUITY"
+
+    # Fallback classification
+    if instrument in ("INDEX", "IDX"):
+        return "INDEX"
+
+    if instrument in ("EQUITY", "EQ"):
+        return "EQUITY"
+
+    return None
+
+
+# --------------------------------------------------
+# MAIN
+# --------------------------------------------------
+
 def main():
 
     print("Loading Dhan instrument master...")
@@ -39,9 +85,10 @@ def main():
 
     df.columns = df.columns.str.strip()
 
-    # Actual Dhan master columns
+    # Required Dhan columns
     required = [
         "SEM_EXM_EXCH_ID",
+        "SEM_SEGMENT",
         "SEM_SMST_SECURITY_ID",
         "SEM_INSTRUMENT_NAME",
         "SEM_TRADING_SYMBOL",
@@ -49,7 +96,10 @@ def main():
         "SEM_EXCH_INSTRUMENT_TYPE",
     ]
 
-    missing = [c for c in required if c not in df.columns]
+    missing = [
+        c for c in required
+        if c not in df.columns
+    ]
 
     if missing:
         raise ValueError(
@@ -75,36 +125,49 @@ def main():
         df["SEM_EXM_EXCH_ID"].map(EXCHANGE_MAP)
     )
 
+    # Normalize instrument type
+    df["normalized_type"] = df.apply(
+        normalize_instrument_type,
+        axis=1
+    )
+
+    # Keep unclassified rows for reporting
+    unknown = df[
+        df["normalized_type"].isna()
+    ].copy()
+
     # Extract database fields
     result = pd.DataFrame({
 
         "exchange_id": df["exchange_id"],
 
-        # Dhan trading symbol
         "ticker": df["SEM_TRADING_SYMBOL"],
 
-        # Human-readable instrument name
         "instrument_name": df["SEM_CUSTOM_SYMBOL"],
 
-        # ISIN is not present in this Dhan master
+        # ISIN unavailable in this Dhan master
         "isin": None,
 
-        # Dhan security ID
         "provider_symbol": df["SEM_SMST_SECURITY_ID"],
 
-        # Instrument classification
-        "instrument_type": df["SEM_EXCH_INSTRUMENT_TYPE"],
+        "instrument_type": df["normalized_type"],
 
-        # Additional information for CSV
+        # Additional Dhan information
         "segment": df["SEM_SEGMENT"],
+
         "dhan_instrument_name": df["SEM_INSTRUMENT_NAME"],
+
+        "exchange_instrument_type": df[
+            "SEM_EXCH_INSTRUMENT_TYPE"
+        ],
     })
 
     # Remove invalid rows
     result = result[
         (result["ticker"] != "") &
         (result["instrument_name"] != "") &
-        (result["provider_symbol"] != "")
+        (result["provider_symbol"] != "") &
+        (result["instrument_type"].notna())
     ].copy()
 
     # Remove duplicates
@@ -116,22 +179,42 @@ def main():
         ["exchange_id", "ticker"]
     ).reset_index(drop=True)
 
-    # Export CSV
+    # --------------------------------------------------
+    # EXPORT CSV
+    # --------------------------------------------------
+
     result.to_csv(
         OUTPUT_CSV,
         index=False
     )
 
-    print(f"CSV created: {OUTPUT_CSV}")
+    print(f"\nCSV created: {OUTPUT_CSV}")
 
-    # Generate SQL
+    # --------------------------------------------------
+    # GENERATE SINGLE INSERT WITH MULTIPLE VALUES
+    # --------------------------------------------------
+
     sql = [
         "-- Generated from Dhan instrument master",
         "-- NSE = 1, BSE = 2",
         "",
         "BEGIN;",
-        ""
+        "",
+        "INSERT INTO instruments (",
+        "    exchange_id,",
+        "    ticker,",
+        "    instrument_name,",
+        "    isin,",
+        "    provider_symbol,",
+        "    instrument_type,",
+        "    sector,",
+        "    industry,",
+        "    is_active",
+        ")",
+        "VALUES"
     ]
+
+    value_rows = []
 
     for _, row in result.iterrows():
 
@@ -143,34 +226,30 @@ def main():
         provider_symbol = sql_value(row["provider_symbol"])
         instrument_type = sql_value(row["instrument_type"])
 
-        statement = f"""
-INSERT INTO instruments (
-    exchange_id,
-    ticker,
-    instrument_name,
-    isin,
-    provider_symbol,
-    instrument_type,
-    sector,
-    industry,
-    is_active
-)
-VALUES (
-    {exchange_id},
-    {ticker},
-    {instrument_name},
-    {isin},
-    {provider_symbol},
-    {instrument_type},
-    NULL,
-    NULL,
-    TRUE
-)
-ON CONFLICT DO NOTHING;
-"""
+        values = (
+            f"    ({exchange_id}, "
+            f"{ticker}, "
+            f"{instrument_name}, "
+            f"{isin}, "
+            f"{provider_symbol}, "
+            f"{instrument_type}, "
+            f"NULL, "
+            f"NULL, "
+            f"TRUE)"
+        )
 
-        sql.append(statement)
+        value_rows.append(values)
 
+    if value_rows:
+
+        sql.append(",\n".join(value_rows))
+        sql.append("ON CONFLICT DO NOTHING;")
+
+    else:
+
+        sql.append("-- No valid instruments found.")
+
+    sql.append("")
     sql.append("COMMIT;")
 
     Path(OUTPUT_SQL).write_text(
@@ -178,10 +257,32 @@ ON CONFLICT DO NOTHING;
         encoding="utf-8"
     )
 
-    # Summary
+    print(f"SQL created: {OUTPUT_SQL}")
+
+    # --------------------------------------------------
+    # EXPORT UNKNOWN INSTRUMENTS
+    # --------------------------------------------------
+
+    if not unknown.empty:
+
+        unknown.to_csv(
+            "unknown_instruments.csv",
+            index=False
+        )
+
+        print(
+            f"\nUnknown instruments: {len(unknown)}"
+        )
+
+        print("Saved: unknown_instruments.csv")
+
+    # --------------------------------------------------
+    # SUMMARY
+    # --------------------------------------------------
+
     print("\n========== EXTRACTION SUMMARY ==========")
 
-    print(f"Total instruments: {len(result)}")
+    print(f"Total valid instruments: {len(result)}")
 
     print(
         "NSE:",
@@ -205,6 +306,10 @@ ON CONFLICT DO NOTHING;
     print(f"1. {OUTPUT_CSV}")
     print(f"2. {OUTPUT_SQL}")
 
+    if not unknown.empty:
+        print("3. unknown_instruments.csv")
+
 
 if __name__ == "__main__":
     main()
+

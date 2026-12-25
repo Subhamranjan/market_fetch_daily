@@ -462,23 +462,42 @@ def frame_to_upload_job(frame, job_info):
     job["rows"] = frame.astype(object).where(pd.notna(frame), None).values.tolist()
     return job
 
+def normalize_search_name(value):
+    """Normalize names for matching, ignoring spaces and punctuation."""
+    return re.sub(
+        r"[^a-z0-9]",
+        "",
+        str(value or "").casefold()
+    )
+
+
 def resolve_instrument_names(kind, exchange, raw_names):
-    """Resolve multiple instruments using aliases and Dhan master."""
+    """Resolve instruments using multiple Dhan master columns."""
 
     if kind == "stock":
         rows = stock_options(exchange)
-        symbol_col, name_col = "symbol", "name"
+        search_columns = ["symbol", "name"]
 
     elif kind == "index":
         rows = index_options()
-        symbol_col, name_col = "index_name", "index_name"
+        search_columns = [
+            "index_name",
+            "SEM_CUSTOM_SYMBOL",
+            "SEM_TRADING_SYMBOL",
+            "SM_SYMBOL_NAME",
+        ]
 
     elif kind == "commodity":
         rows = commodity_options()
-        symbol_col, name_col = "symbol", "name"
+        search_columns = ["symbol", "name"]
 
     else:
         raise ValueError(f"Unknown instrument type: {kind}")
+
+    # Keep only columns that actually exist.
+    search_columns = [
+        col for col in search_columns if col in rows.columns
+    ]
 
     instruments = []
     seen = set()
@@ -490,61 +509,86 @@ def resolve_instrument_names(kind, exchange, raw_names):
         if not original_query:
             continue
 
-        # Apply aliases
-        query = normalize_instrument_name(original_query)
+        query = normalize_search_name(original_query)
 
-        if query.casefold() != original_query.casefold():
-            print(f"Alias: {original_query} -> {query}")
+        # --------------------------------------------------
+        # EXACT MATCH
+        # --------------------------------------------------
 
-        # Exact matching
-        exact = rows[
-            rows[symbol_col].astype(str).str.casefold().eq(query.casefold())
-            | rows[name_col].astype(str).str.casefold().eq(query.casefold())
-        ]
+        exact_mask = pd.Series(False, index=rows.index)
 
-        if len(exact) == 1:
-            match = exact.iloc[0]
+        for col in search_columns:
+            exact_mask |= rows[col].apply(
+                normalize_search_name
+            ).eq(query)
 
-        else:
-            # Partial matching
-            matches = rows[
-                rows[symbol_col].astype(str).str.contains(
-                    query, case=False, na=False, regex=False
+        matches = rows[exact_mask]
+
+        # --------------------------------------------------
+        # PARTIAL MATCH
+        # --------------------------------------------------
+
+        if matches.empty:
+
+            partial_mask = pd.Series(False, index=rows.index)
+
+            for col in search_columns:
+                partial_mask |= rows[col].apply(
+                    normalize_search_name
+                ).str.contains(query, regex=False, na=False)
+
+            matches = rows[partial_mask]
+
+        # --------------------------------------------------
+        # RESULT VALIDATION
+        # --------------------------------------------------
+
+        if matches.empty:
+            print(f"NOT FOUND: {original_query}")
+            continue
+
+        # Avoid duplicate matches for the same Dhan security ID.
+        matches = matches.drop_duplicates("security_id")
+
+        if len(matches) > 1:
+
+            print(
+                f"\nAMBIGUOUS: '{original_query}' "
+                "matches multiple instruments:"
+            )
+
+            for _, row in matches.head(20).iterrows():
+                print(
+                    f"  {row.get('index_name', row.get('name', ''))} "
+                    f"({row.get('SEM_TRADING_SYMBOL', row.get('symbol', ''))})"
                 )
-                | rows[name_col].astype(str).str.contains(
-                    query, case=False, na=False, regex=False
-                )
-            ]
 
-            if matches.empty:
-                print(f"NOT FOUND: {original_query}")
-                continue
+            print("Enter a more specific instrument name.")
+            continue
 
-            if len(matches) > 1:
-                print(f"\nAMBIGUOUS: '{original_query}' matches multiple instruments:")
+        match = matches.iloc[0]
 
-                for _, row in matches.head(20).iterrows():
-                    print(f"  {row[name_col]} ({row[symbol_col]})")
-
-                print("Enter the exact ticker/name instead; this item was skipped.")
-                continue
-
-            match = matches.iloc[0]
-
-        # Extract Dhan instrument information
-        ticker = str(match[symbol_col]).strip()
+        # --------------------------------------------------
+        # EXTRACT INSTRUMENT INFORMATION
+        # --------------------------------------------------
 
         if kind == "index":
+
+            # Use Dhan's custom display name.
+            ticker = str(match["index_name"]).strip()
             name = ticker
             provider_symbol = str(match["security_id"]).split(".")[0]
 
         else:
-            name = str(match[name_col]).strip() or ticker
+
+            ticker = str(match["symbol"]).strip()
+            name = str(match["name"]).strip() or ticker
+
             provider_symbol = str(
                 match["SEM_SMST_SECURITY_ID"]
             ).split(".")[0]
 
-        # Prevent duplicates
+        # Prevent duplicate instruments.
         key = (ticker.casefold(), provider_symbol)
 
         if key in seen:
@@ -563,7 +607,10 @@ def resolve_instrument_names(kind, exchange, raw_names):
         instruments.append(item)
         seen.add(key)
 
-        print(f"Resolved: {name} ({ticker})")
+        print(
+            f"Resolved: {name} "
+            f"({ticker}) [Security ID: {provider_symbol}]"
+        )
 
     return instruments
 
