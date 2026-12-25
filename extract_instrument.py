@@ -15,10 +15,16 @@ EXCHANGE_MAP = {
 
 
 def sql_value(value):
-    if pd.isna(value) or str(value).strip() in ("", "NA", "N/A"):
+
+    if pd.isna(value):
         return "NULL"
 
-    return "'" + str(value).strip().replace("'", "''") + "'"
+    value = str(value).strip()
+
+    if value.upper() in ("", "NA", "N/A", "NAN", "NONE"):
+        return "NULL"
+
+    return "'" + value.replace("'", "''") + "'"
 
 
 def main():
@@ -33,46 +39,68 @@ def main():
 
     df.columns = df.columns.str.strip()
 
+    # Actual Dhan master columns
     required = [
-        "EXCH_ID",
-        "SECURITY_ID",
-        "ISIN",
-        "INSTRUMENT",
-        "SYMBOL_NAME",
-        "DISPLAY_NAME",
+        "SEM_EXM_EXCH_ID",
+        "SEM_SMST_SECURITY_ID",
+        "SEM_INSTRUMENT_NAME",
+        "SEM_TRADING_SYMBOL",
+        "SEM_CUSTOM_SYMBOL",
+        "SEM_EXCH_INSTRUMENT_TYPE",
     ]
 
     missing = [c for c in required if c not in df.columns]
 
     if missing:
-        raise ValueError(f"Missing columns: {missing}")
+        raise ValueError(
+            f"Missing columns: {missing}\n"
+            f"Available columns: {list(df.columns)}"
+        )
 
-    # Clean values
+    # Clean data
     for col in required:
         df[col] = df[col].fillna("").str.strip()
 
     # NSE and BSE only
-    df["EXCH_ID"] = df["EXCH_ID"].str.upper()
+    df["SEM_EXM_EXCH_ID"] = (
+        df["SEM_EXM_EXCH_ID"].str.upper()
+    )
 
-    df = df[df["EXCH_ID"].isin(EXCHANGE_MAP)].copy()
+    df = df[
+        df["SEM_EXM_EXCH_ID"].isin(EXCHANGE_MAP)
+    ].copy()
 
-    # Exchange ID
-    df["exchange_id"] = df["EXCH_ID"].map(EXCHANGE_MAP)
+    # Exchange mapping
+    df["exchange_id"] = (
+        df["SEM_EXM_EXCH_ID"].map(EXCHANGE_MAP)
+    )
 
-    # Map Dhan instrument classification
-    df["instrument_type"] = df["INSTRUMENT"].str.upper()
-
-    # Extract database columns
+    # Extract database fields
     result = pd.DataFrame({
+
         "exchange_id": df["exchange_id"],
-        "ticker": df["SYMBOL_NAME"],
-        "instrument_name": df["DISPLAY_NAME"],
-        "isin": df["ISIN"],
-        "provider_symbol": df["SECURITY_ID"],
-        "instrument_type": df["instrument_type"],
+
+        # Dhan trading symbol
+        "ticker": df["SEM_TRADING_SYMBOL"],
+
+        # Human-readable instrument name
+        "instrument_name": df["SEM_CUSTOM_SYMBOL"],
+
+        # ISIN is not present in this Dhan master
+        "isin": None,
+
+        # Dhan security ID
+        "provider_symbol": df["SEM_SMST_SECURITY_ID"],
+
+        # Instrument classification
+        "instrument_type": df["SEM_EXCH_INSTRUMENT_TYPE"],
+
+        # Additional information for CSV
+        "segment": df["SEM_SEGMENT"],
+        "dhan_instrument_name": df["SEM_INSTRUMENT_NAME"],
     })
 
-    # Remove invalid records
+    # Remove invalid rows
     result = result[
         (result["ticker"] != "") &
         (result["instrument_name"] != "") &
@@ -81,19 +109,26 @@ def main():
 
     # Remove duplicates
     result = result.drop_duplicates(
-        subset=["exchange_id", "ticker", "provider_symbol"]
+        subset=["exchange_id", "ticker"]
     )
 
     result = result.sort_values(
         ["exchange_id", "ticker"]
     ).reset_index(drop=True)
 
-    # CSV output
-    result.to_csv(OUTPUT_CSV, index=False)
+    # Export CSV
+    result.to_csv(
+        OUTPUT_CSV,
+        index=False
+    )
 
-    # SQL output
+    print(f"CSV created: {OUTPUT_CSV}")
+
+    # Generate SQL
     sql = [
         "-- Generated from Dhan instrument master",
+        "-- NSE = 1, BSE = 2",
+        "",
         "BEGIN;",
         ""
     ]
@@ -158,9 +193,13 @@ ON CONFLICT DO NOTHING;
         len(result[result["exchange_id"] == 2])
     )
 
-    print("\nInstrument types:")
+    print("\nInstrument classifications:")
 
-    print(result["instrument_type"].value_counts())
+    print(
+        result["instrument_type"]
+        .value_counts()
+        .to_string()
+    )
 
     print("\nGenerated files:")
     print(f"1. {OUTPUT_CSV}")
@@ -169,4 +208,3 @@ ON CONFLICT DO NOTHING;
 
 if __name__ == "__main__":
     main()
-
