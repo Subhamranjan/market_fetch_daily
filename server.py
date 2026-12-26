@@ -164,6 +164,14 @@ INDEX_TABLES = {
     "60m": "indices_60min",
     "1d": "indices_daily",
 }
+COMMODITY_TABLES = {
+    "1m": "commodity_1min",
+    "5m": "commodity_5min",
+    "15m": "commodity_15min",
+    "25m": "commodity_25min",
+    "60m": "commodity_60min",
+    "1d": "commodity_daily",
+}
 
 # Python code uses 
 def normalize_timeframe(value):
@@ -251,6 +259,68 @@ def _ensure_partition(cur, table, stamp):
     cur.execute(f"""CREATE TABLE IF NOT EXISTS "{part}" PARTITION OF "{table}"
                     FOR VALUES FROM ('{month_start.isoformat()}') TO ('{next_month.isoformat()}')""")
 
+def _ensure_inventory_statistics_table(cur):
+    """Create the small persistent inventory cache if it does not exist."""
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS inventory_statistics (
+            instrument_id BIGINT NOT NULL
+                REFERENCES instruments(id) ON DELETE CASCADE,
+            timeframe VARCHAR(10) NOT NULL,
+            total_rows BIGINT NOT NULL DEFAULT 0,
+            first_candle DATE,
+            latest_candle DATE,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (instrument_id, timeframe)
+        )
+    """)
+    cur.execute("""
+        CREATE INDEX IF NOT EXISTS idx_inventory_statistics_timeframe
+        ON inventory_statistics(timeframe)
+    """)
+
+
+def _update_instrument_inventory(cur, instrument_id, timeframe, table):
+    """Refresh cached count/date range for one instrument and one candle table."""
+    _ensure_inventory_statistics_table(cur)
+    timeframe = normalize_timeframe(timeframe)
+    stats_timeframe = "daily" if timeframe == "1d" else timeframe
+
+    # Table names are selected only from the fixed mappings above.
+    cur.execute(
+        sql.SQL("""
+            SELECT COUNT(*), MIN(candle_time)::DATE, MAX(candle_time)::DATE
+            FROM {}
+            WHERE instrument_id = %s
+        """).format(sql.Identifier(table)),
+        (instrument_id,),
+    )
+    total_rows, first_candle, latest_candle = cur.fetchone()
+
+    if not total_rows:
+        cur.execute("""
+            DELETE FROM inventory_statistics
+            WHERE instrument_id = %s AND timeframe = %s
+        """, (instrument_id, stats_timeframe))
+        return
+
+    cur.execute("""
+        INSERT INTO inventory_statistics (
+            instrument_id, timeframe, total_rows,
+            first_candle, latest_candle, updated_at
+        )
+        VALUES (%s, %s, %s, %s, %s, NOW())
+        ON CONFLICT (instrument_id, timeframe)
+        DO UPDATE SET
+            total_rows = EXCLUDED.total_rows,
+            first_candle = EXCLUDED.first_candle,
+            latest_candle = EXCLUDED.latest_candle,
+            updated_at = NOW()
+    """, (
+        instrument_id, stats_timeframe, total_rows,
+        first_candle, latest_candle,
+    ))
+
+
 def _find_col(columns, *names):
     """Resolve source columns despite punctuation, BOM, or whitespace differences."""
     def key(value):
@@ -298,6 +368,8 @@ def _store_candles(
     # --------------------------------------------------
     if is_index:
         table = INDEX_TABLES.get(timeframe)
+    elif is_commodity:
+        table = COMMODITY_TABLES.get(timeframe)
     else:
         table = MARKET_TABLES.get(timeframe)
 
@@ -916,7 +988,12 @@ def _store_candles(
     ))
 
     # --------------------------------------------------
-    # 9. RETURN RESULTS
+    # 9. UPDATE PERSISTENT INVENTORY CACHE
+    # --------------------------------------------------
+    _update_instrument_inventory(cur, iid, timeframe, table)
+
+    # --------------------------------------------------
+    # 10. RETURN RESULTS
     # --------------------------------------------------
     return len(prepared), inserted
 
@@ -968,6 +1045,7 @@ def upload_jobs(jobs):
                             dhan_security_id=job.get("dhan_security_id"),
                         )
                         messages.append(f"{ticker} ({exchange}) {timeframe}: {inserted}/{received} candles inserted")
+        _invalidate_database_stats_cache()
         return "Upload completed. " + "; ".join(messages)
     finally:
         conn.close()
@@ -994,7 +1072,7 @@ def count_existing_candles(
         table = INDEX_TABLES.get(timeframe)
     elif kind == "commodity":
         instrument_type = "COMMODITY"
-        table = MARKET_TABLES.get(timeframe)
+        table = COMMODITY_TABLES.get(timeframe)
     elif kind == "stock":
         instrument_type = "EQUITY"
         table = MARKET_TABLES.get(timeframe)
@@ -1652,122 +1730,308 @@ def pg_size_pretty(size_bytes):
 
 
 def get_historical_inventory(cur):
-    """
-    Build inventory with one aggregate scan per physical candle table.
+    """Read inventory_statistics; never scan candle history for the monitor."""
+    _ensure_inventory_statistics_table(cur)
 
-    Stocks and commodities share market_* tables, so they are grouped in the
-    same query rather than scanning each market table once per category.
-    Exact counts and date bounds are returned for every instrument/timeframe.
-    """
-    timeframe_tables = {
-        "daily": ("indices_daily", "market_daily"),
-        "60m":   ("indices_60min", "market_60min"),
-        "25m":   ("indices_25min", "market_25min"),
-        "15m":   ("indices_15min", "market_15min"),
-        "5m":    ("indices_5min", "market_5min"),
-        "1m":    ("indices_1min", "market_1min"),
-    }
-    timeframes = list(timeframe_tables)
+    timeframes = ["daily", "60m", "25m", "15m", "5m", "1m"]
     inventory = {"indices": {}, "stocks": {}, "commodities": {}}
 
-    for timeframe, (index_table, market_table) in timeframe_tables.items():
-        for category, table_name, allowed_types in (
-            ("indices", index_table, ("INDEX",)),
-            ("market", market_table, ("EQUITY", "COMMODITY")),
-        ):
-            cur.execute("SELECT to_regclass(%s)", (f"public.{table_name}",))
-            if cur.fetchone()[0] is None:
-                continue
+    cur.execute("""
+        SELECT
+            i.id,
+            i.exchange_id,
+            e.exchange_code,
+            i.ticker,
+            COALESCE(i.instrument_name, i.ticker) AS instrument,
+            i.instrument_type,
+            s.timeframe,
+            s.total_rows,
+            s.first_candle,
+            s.latest_candle
+        FROM inventory_statistics s
+        JOIN instruments i ON i.id = s.instrument_id
+        JOIN exchanges e ON e.id = i.exchange_id
+        WHERE i.is_active = TRUE
+          AND i.instrument_type IN ('INDEX', 'EQUITY', 'COMMODITY')
+        ORDER BY i.instrument_name, s.timeframe
+    """)
 
-            cur.execute(f"""
-                SELECT
-                    i.id,
-                    i.exchange_id,
-                    e.exchange_code,
-                    i.ticker,
-                    COALESCE(i.instrument_name, i.ticker) AS instrument,
-                    i.instrument_type,
-                    COUNT(*) AS total_rows,
-                    MIN(h.candle_time) AS first_date,
-                    MAX(h.candle_time) AS last_date
-                FROM "{table_name}" h
-                JOIN instruments i ON i.id = h.instrument_id
-                JOIN exchanges e ON e.id = i.exchange_id
-                WHERE i.instrument_type = ANY(%s)
-                GROUP BY
-                    i.id, i.exchange_id, e.exchange_code,
-                    i.ticker, i.instrument_name, i.instrument_type
-                ORDER BY instrument
-            """, (list(allowed_types),))
+    for row in cur.fetchall():
+        (instrument_id, exchange_id, exchange_code, ticker,
+         instrument_name, instrument_type, timeframe, total_rows,
+         first_date, latest_date) = row
 
-            for row in cur.fetchall():
-                (instrument_id, exchange_id, exchange_code, ticker,
-                 instrument_name, instrument_type, total_rows,
-                 first_date, last_date) = row
+        if instrument_type == "INDEX":
+            category = "indices"
+        elif instrument_type == "EQUITY":
+            category = "stocks"
+        elif instrument_type == "COMMODITY":
+            category = "commodities"
+        else:
+            continue
 
-                actual_category = (
-                    "indices" if instrument_type == "INDEX"
-                    else "stocks" if instrument_type == "EQUITY"
-                    else "commodities"
-                )
-                item = inventory[actual_category].get(instrument_id)
-
-                if item is None:
-                    item = {
-                        "id": instrument_id,
-                        "exchange_id": exchange_id,
-                        "exchange": exchange_code,
-                        "instrument": instrument_name,
-                    }
-                    for tf in timeframes:
-                        item[tf] = {
-                            "count": 0,
-                            "start_year": None,
-                            "end_year": None,
-                            "first_date": None,
-                            "latest_date": None,
-                        }
-
-                    if actual_category == "commodities":
-                        ticker_upper = str(ticker or "").strip().upper()
-                        match = re.search(r"-(\d{2}[A-Z]{3}\d{4})-FUT$", ticker_upper)
-                        expiry = None
-                        if match:
-                            expiry_code = match.group(1)
-                            try:
-                                expiry = datetime.strptime(
-                                    expiry_code, "%d%b%Y"
-                                ).strftime("%Y-%m-%d")
-                            except ValueError:
-                                expiry = expiry_code
-
-                        commodity = re.sub(
-                            r"-\d{2}[A-Z]{3}\d{4}-FUT$", "", ticker_upper
-                        )
-                        item.update({
-                            "commodity": commodity,
-                            "contract": instrument_name,
-                            "expiry": expiry,
-                        })
-
-                    inventory[actual_category][instrument_id] = item
-
-                item[timeframe] = {
-                    "count": int(total_rows or 0),
-                    "start_year": first_date.year if first_date else None,
-                    "end_year": last_date.year if last_date else None,
-                    "first_date": first_date.strftime("%d-%m-%Y") if first_date else None,
-                    "latest_date": last_date.strftime("%d-%m-%Y") if last_date else None,
+        item = inventory[category].get(instrument_id)
+        if item is None:
+            item = {
+                "id": instrument_id,
+                "exchange_id": exchange_id,
+                "exchange": exchange_code,
+                "instrument": instrument_name,
+            }
+            for tf in timeframes:
+                item[tf] = {
+                    "count": 0,
+                    "start_year": None,
+                    "end_year": None,
+                    "first_date": None,
+                    "latest_date": None,
                 }
 
+            if category == "commodities":
+                ticker_upper = str(ticker or "").strip().upper()
+                match = re.search(r"-(\d{2}[A-Z]{3}\d{4})-FUT$", ticker_upper)
+                expiry = None
+                if match:
+                    expiry_code = match.group(1)
+                    try:
+                        expiry = datetime.strptime(
+                            expiry_code, "%d%b%Y"
+                        ).strftime("%Y-%m-%d")
+                    except ValueError:
+                        expiry = expiry_code
+                commodity = re.sub(
+                    r"-\d{2}[A-Z]{3}\d{4}-FUT$", "", ticker_upper
+                )
+                item.update({
+                    "commodity": commodity,
+                    "contract": instrument_name,
+                    "expiry": expiry,
+                })
+
+            inventory[category][instrument_id] = item
+
+        if timeframe not in item:
+            continue
+
+        item[timeframe] = {
+            "count": int(total_rows or 0),
+            "start_year": first_date.year if first_date else None,
+            "end_year": latest_date.year if latest_date else None,
+            "first_date": first_date.strftime("%d-%m-%Y") if first_date else None,
+            "latest_date": latest_date.strftime("%d-%m-%Y") if latest_date else None,
+        }
+
     return {
-        "indices": sorted(inventory["indices"].values(), key=lambda x: x["instrument"]),
-        "stocks": sorted(inventory["stocks"].values(), key=lambda x: x["instrument"]),
+        "indices": sorted(
+            inventory["indices"].values(), key=lambda x: x["instrument"]
+        ),
+        "stocks": sorted(
+            inventory["stocks"].values(), key=lambda x: x["instrument"]
+        ),
         "commodities": sorted(
             inventory["commodities"].values(),
             key=lambda x: (x["commodity"], x["expiry"] or "")
         ),
     }
+
+
+def rebuild_inventory_statistics():
+    """One-time/full rebuild of inventory_statistics from all candle tables."""
+    timeframe_tables = {
+        "daily": {
+            "indices": "indices_daily",
+            "stocks": "market_daily",
+            "commodities": "commodity_daily",
+        },
+        "60m": {
+            "indices": "indices_60min",
+            "stocks": "market_60min",
+            "commodities": "commodity_60min",
+        },
+        "25m": {
+            "indices": "indices_25min",
+            "stocks": "market_25min",
+            "commodities": "commodity_25min",
+        },
+        "15m": {
+            "indices": "indices_15min",
+            "stocks": "market_15min",
+            "commodities": "commodity_15min",
+        },
+        "5m": {
+            "indices": "indices_5min",
+            "stocks": "market_5min",
+            "commodities": "commodity_5min",
+        },
+        "1m": {
+            "indices": "indices_1min",
+            "stocks": "market_1min",
+            "commodities": "commodity_1min",
+        },
+    }
+    category_types = {
+        "indices": "INDEX",
+        "stocks": "EQUITY",
+        "commodities": "COMMODITY",
+    }
+
+    conn = psycopg2.connect(**DB)
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                _ensure_inventory_statistics_table(cur)
+                cur.execute("TRUNCATE TABLE inventory_statistics")
+
+                for timeframe, categories in timeframe_tables.items():
+                    for category, table in categories.items():
+                        cur.execute(
+                            "SELECT to_regclass(%s)",
+                            (f"public.{table}",),
+                        )
+                        if cur.fetchone()[0] is None:
+                            print(f"SKIPPED {table}: table does not exist")
+                            continue
+
+                        instrument_type = category_types[category]
+                        print(f"Rebuilding {table} ({timeframe})...")
+                        cur.execute(
+                            sql.SQL("""
+                                INSERT INTO inventory_statistics (
+                                    instrument_id, timeframe, total_rows,
+                                    first_candle, latest_candle, updated_at
+                                )
+                                SELECT
+                                    h.instrument_id,
+                                    %s,
+                                    COUNT(*),
+                                    MIN(h.candle_time)::DATE,
+                                    MAX(h.candle_time)::DATE,
+                                    NOW()
+                                FROM {} h
+                                JOIN instruments i ON i.id = h.instrument_id
+                                WHERE i.instrument_type = %s
+                                GROUP BY h.instrument_id
+                                ON CONFLICT (instrument_id, timeframe)
+                                DO UPDATE SET
+                                    total_rows = EXCLUDED.total_rows,
+                                    first_candle = EXCLUDED.first_candle,
+                                    latest_candle = EXCLUDED.latest_candle,
+                                    updated_at = NOW()
+                            """).format(sql.Identifier(table)),
+                            (timeframe, instrument_type),
+                        )
+                        print(f"  Updated {cur.rowcount:,} instruments")
+
+        print("Inventory statistics rebuild completed.")
+    finally:
+        conn.close()
+
+    _invalidate_database_stats_cache()
+
+
+def migrate_legacy_commodity_candles():
+    """Copy legacy COMMODITY rows from market_* into commodity_* without deleting source rows."""
+    timeframe_tables = {
+        "1d": ("market_daily", "commodity_daily"),
+        "60m": ("market_60min", "commodity_60min"),
+        "25m": ("market_25min", "commodity_25min"),
+        "15m": ("market_15min", "commodity_15min"),
+        "5m": ("market_5min", "commodity_5min"),
+        "1m": ("market_1min", "commodity_1min"),
+    }
+    required = {
+        "instrument_id", "candle_time", "open", "high",
+        "low", "close", "volume",
+    }
+
+    conn = psycopg2.connect(**DB)
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                for timeframe, (source, target) in timeframe_tables.items():
+                    cur.execute(
+                        "SELECT to_regclass(%s), to_regclass(%s)",
+                        (f"public.{source}", f"public.{target}"),
+                    )
+                    source_exists, target_exists = cur.fetchone()
+                    if source_exists is None or target_exists is None:
+                        print(f"SKIPPED {timeframe}: {source} or {target} is missing")
+                        continue
+
+                    cur.execute("""
+                        SELECT column_name
+                        FROM information_schema.columns
+                        WHERE table_schema = 'public'
+                          AND table_name = %s
+                          AND is_generated = 'NEVER'
+                          AND is_identity = 'NO'
+                        ORDER BY ordinal_position
+                    """, (source,))
+                    source_columns = {r[0] for r in cur.fetchall()}
+                    cur.execute("""
+                        SELECT column_name
+                        FROM information_schema.columns
+                        WHERE table_schema = 'public'
+                          AND table_name = %s
+                          AND is_generated = 'NEVER'
+                          AND is_identity = 'NO'
+                        ORDER BY ordinal_position
+                    """, (target,))
+                    target_columns = {r[0] for r in cur.fetchall()}
+                    common = source_columns & target_columns
+                    if not required.issubset(common):
+                        print(f"SKIPPED {timeframe}: required candle columns differ")
+                        continue
+
+                    # Create all destination monthly partitions before inserting.
+                    cur.execute("""
+                        SELECT c.relkind
+                        FROM pg_class c
+                        WHERE c.oid = to_regclass(%s)
+                    """, (f"public.{target}",))
+                    target_is_partitioned = cur.fetchone()[0] == "p"
+                    if target_is_partitioned:
+                        cur.execute(
+                            sql.SQL("""
+                                SELECT DISTINCT date_trunc('month', h.candle_time)
+                                FROM {} h
+                                JOIN instruments i ON i.id = h.instrument_id
+                                WHERE i.instrument_type = 'COMMODITY'
+                                ORDER BY 1
+                            """).format(sql.Identifier(source))
+                        )
+                        for (month_start,) in cur.fetchall():
+                            _ensure_partition(cur, target, month_start)
+
+                    columns = sorted(common)
+                    insert_columns = sql.SQL(", ").join(
+                        sql.Identifier(c) for c in columns
+                    )
+                    select_columns = sql.SQL(", ").join(
+                        sql.SQL("h.{}").format(sql.Identifier(c)) for c in columns
+                    )
+                    cur.execute(
+                        sql.SQL("""
+                            INSERT INTO {} ({})
+                            SELECT {}
+                            FROM {} h
+                            JOIN instruments i ON i.id = h.instrument_id
+                            WHERE i.instrument_type = 'COMMODITY'
+                            ON CONFLICT (instrument_id, candle_time) DO NOTHING
+                        """).format(
+                            sql.Identifier(target), insert_columns,
+                            select_columns, sql.Identifier(source),
+                        )
+                    )
+                    print(
+                        f"{timeframe}: copied {cur.rowcount:,} rows "
+                        f"from {source} to {target}"
+                    )
+        print("Legacy commodity migration completed; source rows were retained.")
+    finally:
+        conn.close()
+
+    _invalidate_database_stats_cache()
 
 
 def get_database_stats():
@@ -1966,6 +2230,12 @@ def get_database_stats():
 _DB_STATS_CACHE = {"created": 0.0, "data": None}
 _DB_STATS_CACHE_TTL = 60.0
 _DB_STATS_CACHE_LOCK = __import__("threading").Lock()
+
+
+def _invalidate_database_stats_cache():
+    with _DB_STATS_CACHE_LOCK:
+        _DB_STATS_CACHE["data"] = None
+        _DB_STATS_CACHE["created"] = 0.0
 
 
 def get_cached_database_stats(force_refresh=False):
