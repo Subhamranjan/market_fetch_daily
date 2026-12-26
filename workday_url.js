@@ -3,6 +3,8 @@
 let outFormat = "sql";
 const DATA = { d: null, h: null, s: null };
 const OUTNAME = { d: "market_daily", h: "index_history", s: "stock_history" };
+let dbStatsLoaded = false;
+let dbStatsRequest = null;
 document.getElementById("start").value = new Date().toLocaleDateString("en-GB");
 
 
@@ -18,8 +20,8 @@ function showTab(name) {
         panel.classList.toggle("active", n === name);
         button.classList.toggle("active", n === name);
     }
-    // Load database statistics when opening Database Monitor.
-    if (name === "Database") {
+    // Load once on first visit. Use the Refresh button for an explicit reload.
+    if (name === "Database" && !dbStatsLoaded) {
         loadDatabaseStats();
     }
 }
@@ -30,22 +32,33 @@ function showTab(name) {
 // ============================================================
 
 function formatInventoryCell(data) {
-    if (!data || data.count === 0) {
+    if (!data || Number(data.count || 0) === 0) {
         return `<span class="zero-value">—</span>`;
     }
 
     const count = Number(data.count).toLocaleString("en-IN");
     const formatDate = value => {
-        if (!value) return "";
-        const raw = String(value);
-        if (/^\\d{2}-\\d{2}-\\d{4}$/.test(raw)) return raw;
+        if (value === null || value === undefined || value === "") return "";
+        const raw = String(value).trim();
+        // Already formatted as DD-MM-YYYY.
+        const dmy = raw.match(/^(\d{2})[-/](\d{2})[-/](\d{4})$/);
+        if (dmy) return `${dmy[1]}-${dmy[2]}-${dmy[3]}`;
+
+        // Parse ISO dates/timestamps without locale-dependent output.
+        const iso = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
+        if (iso) return `${iso[3]}-${iso[2]}-${iso[1]}`;
+
         const date = new Date(raw);
-        return Number.isNaN(date.getTime())
-            ? raw
-            : `${String(date.getDate()).padStart(2, "0")}-${String(date.getMonth() + 1).padStart(2, "0")}-${date.getFullYear()}`;
+        if (Number.isNaN(date.getTime())) return "";
+        return `${String(date.getDate()).padStart(2, "0")}-${String(date.getMonth() + 1).padStart(2, "0")}-${date.getFullYear()}`;
     };
-    const firstDate = formatDate(data.first_date || data.start_date || data.min_date);
-    const latestDate = formatDate(data.latest_date || data.end_date || data.max_date);
+
+    const firstDate = formatDate(
+        data.first_date ?? data.start_date ?? data.min_date ?? data.first_timestamp ?? data.min_timestamp
+    );
+    const latestDate = formatDate(
+        data.latest_date ?? data.end_date ?? data.max_date ?? data.last_timestamp ?? data.max_timestamp
+    );
     const range = firstDate && latestDate
         ? `${firstDate} - ${latestDate}`
         : (data.start_year && data.end_year ? `${data.start_year} - ${data.end_year}` : "");
@@ -60,35 +73,6 @@ function formatBytes(bytes) {
 
 function formatRows(value) {
     return Number(value || 0).toLocaleString("en-IN");
-}
-
-function renderInventory(elementId, rows) {
-
-    const tbody = document.getElementById(elementId);
-
-    if (!Array.isArray(rows) || rows.length === 0) {
-        tbody.innerHTML = `
-            <tr>
-                <td colspan="8" class="db-empty">
-                    No historical data available.
-                </td>
-            </tr>
-        `;
-        return;
-    }
-
-    tbody.innerHTML = rows.map(item => `
-        <tr>
-            <td>${esc(item.exchange_id)}</td>
-            <td>${esc(item.instrument)}</td>
-            <td>${formatInventoryCell(item.daily)}</td>
-            <td>${formatInventoryCell(item["60m"])}</td>
-            <td>${formatInventoryCell(item["25m"])}</td>
-            <td>${formatInventoryCell(item["15m"])}</td>
-            <td>${formatInventoryCell(item["5m"])}</td>
-            <td>${formatInventoryCell(item["1m"])}</td>
-        </tr>
-    `).join("");
 }
 
 function renderInventory(elementId, rows) {
@@ -204,99 +188,82 @@ function renderCommodityInventory(elementId, rows) {
 }
 
 // Commodities: Exchange ID, Commodity, Contract, Expiry, then the six timeframes.
-function renderCommodityInventory(elementId, rows) {
-    const tbody = document.getElementById(elementId);
-
-    if (!Array.isArray(rows) || rows.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="10" class="db-empty">No commodity data available.</td></tr>`;
-        return;
-    }
-
-    tbody.innerHTML = rows.map(item => `
-        <tr>
-            <td>${esc(item.exchange_id)}</td>
-            <td>${esc(item.commodity)}</td>
-            <td>${esc(item.contract)}</td>
-            <td>${esc(item.expiry || "—")}</td>
-            <td>${formatInventoryCell(item.daily)}</td>
-            <td>${formatInventoryCell(item["60m"])}</td>
-            <td>${formatInventoryCell(item["25m"])}</td>
-            <td>${formatInventoryCell(item["15m"])}</td>
-            <td>${formatInventoryCell(item["5m"])}</td>
-            <td>${formatInventoryCell(item["1m"])}</td>
-        </tr>
-    `).join("");
-}
 
 
 // ============================================================
 // DATABASE MONITOR
 // ============================================================
 
-async function loadDatabaseStats() {
+async function loadDatabaseStats(force = false) {
+    // Avoid duplicate simultaneous requests. A normal tab visit uses cached data;
+    // the Refresh Statistics button calls this function with force=true.
+    if (dbStatsRequest) return dbStatsRequest;
+    if (dbStatsLoaded && !force) return;
 
-    const status = document.getElementById("db-status");
-    const storageBody = document.getElementById("db-table-body");
+    dbStatsRequest = (async () => {
+        const status = document.getElementById("db-status");
+        const storageBody = document.getElementById("db-table-body");
 
-    status.className = "status";
-    status.textContent = "Fetching database statistics...";
+        status.className = "status";
+        status.textContent = "Fetching database statistics...";
 
-    storageBody.innerHTML = `
+        storageBody.innerHTML = `
         <tr>
             <td colspan="5">Loading...</td>
         </tr>
     `;
 
-    document.getElementById("db-commodity-inventory").innerHTML =
-        `<tr><td colspan="10">Loading commodity inventory...</td></tr>`;
+        document.getElementById("db-commodity-inventory").innerHTML =
+            `<tr><td colspan="10">Loading commodity inventory...</td></tr>`;
 
-    try {
+        try {
 
-        const response = await fetch("/db-stats");
+            const statsUrl = force ? "/db-stats?refresh=1" : "/db-stats";
+            const response = await fetch(statsUrl, { cache: "no-store" });
 
-        if (!response.ok) {
-            throw new Error(await errText(response));
-        }
+            if (!response.ok) {
+                throw new Error(await errText(response));
+            }
 
-        const data = await response.json();
+            const data = await response.json();
 
-        // --------------------------------
-        // DATABASE SUMMARY
-        // --------------------------------
+            // --------------------------------
+            // DATABASE SUMMARY
+            // --------------------------------
 
-        document.getElementById("db-name").textContent =
-            data.database;
+            document.getElementById("db-name").textContent =
+                data.database;
 
-        document.getElementById("db-tables").textContent =
-            formatRows(data.total_tables);
+            document.getElementById("db-tables").textContent =
+                formatRows(data.total_tables);
 
-        document.getElementById("db-size").textContent =
-            data.database_size;
+            document.getElementById("db-size").textContent =
+                data.database_size;
 
-        // --------------------------------
-        // HISTORICAL DATA INVENTORY
-        // --------------------------------
+            // --------------------------------
+            // HISTORICAL DATA INVENTORY
+            // --------------------------------
 
-        const inventory = data.historical_inventory || {};
+            const inventory = data.historical_inventory || {};
 
-        renderInventory("db-index-inventory", inventory.indices || []);
-        renderStockInventory("db-stock-inventory", inventory.stocks || []);
-        renderCommodityInventory("db-commodity-inventory", inventory.commodities || []);
+            renderInventory("db-index-inventory", inventory.indices || []);
+            renderStockInventory("db-stock-inventory", inventory.stocks || []);
+            renderCommodityInventory("db-commodity-inventory", inventory.commodities || []);
 
-        // --------------------------------
-        // DATABASE STORAGE MONITOR
-        // Only estimated_rows > 0
-        // --------------------------------
+            // --------------------------------
+            // DATABASE STORAGE MONITOR
+            // Only estimated_rows > 0
+            // --------------------------------
 
-        const tables = (data.tables || [])
-            .filter(t => Number(t.estimated_rows) > 0)
-            .sort((a, b) =>
-                Number(b.estimated_rows) - Number(a.estimated_rows)
-            );
+            const tables = (data.tables || [])
+                .filter(t => Number(t.estimated_rows) > 0)
+                .sort((a, b) =>
+                    Number(b.estimated_rows) - Number(a.estimated_rows)
+                );
 
-        if (tables.length === 0) {
+            if (tables.length === 0) {
 
-            storageBody.innerHTML = `
+                storageBody.innerHTML = `
                 <tr>
                     <td colspan="5" class="db-empty">
                         No tables contain data.
@@ -304,27 +271,27 @@ async function loadDatabaseStats() {
                 </tr>
             `;
 
-            status.textContent =
-                "Database statistics loaded. No tables contain rows.";
+                status.textContent =
+                    "Database statistics loaded. No tables contain rows.";
 
-            return;
-        }
+                return;
+            }
 
-        storageBody.innerHTML = tables.map((t, index) => {
+            storageBody.innerHTML = tables.map((t, index) => {
 
-            // Only show partitions with rows > 0.
-            const partitions = (Array.isArray(t.partitions)
-                ? t.partitions
-                : []
-            ).filter(p => Number(p.estimated_rows) > 0);
+                // Only show partitions with rows > 0.
+                const partitions = (Array.isArray(t.partitions)
+                    ? t.partitions
+                    : []
+                ).filter(p => Number(p.estimated_rows) > 0);
 
-            const hasPartitions = partitions.length > 0;
+                const hasPartitions = partitions.length > 0;
 
-            const parentRow = `
+                const parentRow = `
                 <tr class="db-parent">
                     <td>
                         ${hasPartitions
-                    ? `
+                        ? `
                                 <button
                                     class="db-expand-btn"
                                     id="db-btn-${index}"
@@ -333,12 +300,12 @@ async function loadDatabaseStats() {
                                     + Expand
                                 </button>
                             `
-                    : `
+                        : `
                                 <span style="display:inline-block;width:76px">
                                     —
                                 </span>
                             `
-                }
+                    }
 
                         ${esc(t.table)}
                     </td>
@@ -350,11 +317,11 @@ async function loadDatabaseStats() {
                 </tr>
             `;
 
-            let partitionRow = "";
+                let partitionRow = "";
 
-            if (hasPartitions) {
+                if (hasPartitions) {
 
-                partitionRow = `
+                    partitionRow = `
                     <tr
                         class="db-partition-row"
                         id="db-partitions-${index}"
@@ -395,30 +362,37 @@ async function loadDatabaseStats() {
                         </td>
                     </tr>
                 `;
-            }
+                }
 
-            return parentRow + partitionRow;
+                return parentRow + partitionRow;
 
-        }).join("");
+            }).join("");
 
-        status.textContent =
-            `Loaded ${tables.length} tables containing data successfully.`;
+            status.textContent =
+                `Loaded ${tables.length} tables containing data successfully.`;
+            dbStatsLoaded = true;
 
-    } catch (error) {
+        } catch (error) {
 
-        console.error("Database monitor error:", error);
+            console.error("Database monitor error:", error);
 
-        status.className = "status err";
-        status.textContent = "Error: " + error.message;
+            status.className = "status err";
+            status.textContent = "Error: " + error.message;
 
-        storageBody.innerHTML = `
+            storageBody.innerHTML = `
             <tr>
                 <td colspan="5">
                     Failed to load database statistics.
                 </td>
             </tr>
         `;
-    }
+            dbStatsLoaded = false;
+        } finally {
+            dbStatsRequest = null;
+        }
+    })();
+
+    return dbStatsRequest;
 }
 
 

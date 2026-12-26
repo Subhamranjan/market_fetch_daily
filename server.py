@@ -1650,91 +1650,34 @@ def pg_size_pretty(size_bytes):
             return f"{size:.1f} {unit}"
         size /= 1024
 
+
 def get_historical_inventory(cur):
+    """
+    Build inventory with one aggregate scan per physical candle table.
 
-    # -------------------------------------------------
-    # HISTORICAL DATA TABLE MAPPING
-    # -------------------------------------------------
-    # Indices use indices_* tables.
-    # Stocks and commodities share market_* tables.
-    # -------------------------------------------------
-
+    Stocks and commodities share market_* tables, so they are grouped in the
+    same query rather than scanning each market table once per category.
+    Exact counts and date bounds are returned for every instrument/timeframe.
+    """
     timeframe_tables = {
-        "daily": {
-            "indices": "indices_daily",
-            "stocks": "market_daily",
-            "commodities": "market_daily"
-        },
-        "60m": {
-            "indices": "indices_60min",
-            "stocks": "market_60min",
-            "commodities": "market_60min"
-        },
-        "25m": {
-            "indices": "indices_25min",
-            "stocks": "market_25min",
-            "commodities": "market_25min"
-        },
-        "15m": {
-            "indices": "indices_15min",
-            "stocks": "market_15min",
-            "commodities": "market_15min"
-        },
-        "5m": {
-            "indices": "indices_5min",
-            "stocks": "market_5min",
-            "commodities": "market_5min"
-        },
-        "1m": {
-            "indices": "indices_1min",
-            "stocks": "market_1min",
-            "commodities": "market_1min"
-        }
+        "daily": ("indices_daily", "market_daily"),
+        "60m":   ("indices_60min", "market_60min"),
+        "25m":   ("indices_25min", "market_25min"),
+        "15m":   ("indices_15min", "market_15min"),
+        "5m":    ("indices_5min", "market_5min"),
+        "1m":    ("indices_1min", "market_1min"),
     }
+    timeframes = list(timeframe_tables)
+    inventory = {"indices": {}, "stocks": {}, "commodities": {}}
 
-    # -------------------------------------------------
-    # INSTRUMENT CATEGORIES
-    # -------------------------------------------------
-
-    instrument_types = {
-        "indices": "INDEX",
-        "stocks": "EQUITY",
-        "commodities": "COMMODITY"
-    }
-
-    timeframes = ["daily", "60m", "25m", "15m", "5m", "1m"]
-
-    # Separate inventory for each instrument category.
-    inventory = {
-        category: {}
-        for category in instrument_types
-    }
-
-    # -------------------------------------------------
-    # PROCESS EACH CATEGORY AND TIMEFRAME
-    # -------------------------------------------------
-
-    for category, instrument_type in instrument_types.items():
-
-        for timeframe, tables in timeframe_tables.items():
-
-            table_name = tables[category]
-
-            # Check whether the historical table exists.
-            cur.execute(
-                "SELECT to_regclass(%s)",
-                (f"public.{table_name}",)
-            )
-
+    for timeframe, (index_table, market_table) in timeframe_tables.items():
+        for category, table_name, allowed_types in (
+            ("indices", index_table, ("INDEX",)),
+            ("market", market_table, ("EQUITY", "COMMODITY")),
+        ):
+            cur.execute("SELECT to_regclass(%s)", (f"public.{table_name}",))
             if cur.fetchone()[0] is None:
                 continue
-
-            # -------------------------------------------------
-            # FETCH INSTRUMENT HISTORY STATISTICS
-            # -------------------------------------------------
-            # Group by instrument so that every contract receives
-            # its own historical data statistics.
-            # -------------------------------------------------
 
             cur.execute(f"""
                 SELECT
@@ -1743,153 +1686,89 @@ def get_historical_inventory(cur):
                     e.exchange_code,
                     i.ticker,
                     COALESCE(i.instrument_name, i.ticker) AS instrument,
+                    i.instrument_type,
                     COUNT(*) AS total_rows,
                     MIN(h.candle_time) AS first_date,
                     MAX(h.candle_time) AS last_date
-
                 FROM "{table_name}" h
-
-                JOIN instruments i
-                    ON i.id = h.instrument_id
-
-                JOIN exchanges e
-                    ON e.id = i.exchange_id
-
-                WHERE i.instrument_type = %s
-
+                JOIN instruments i ON i.id = h.instrument_id
+                JOIN exchanges e ON e.id = i.exchange_id
+                WHERE i.instrument_type = ANY(%s)
                 GROUP BY
-                    i.id,
-                    i.exchange_id,
-                    e.exchange_code,
-                    i.ticker,
-                    i.instrument_name
+                    i.id, i.exchange_id, e.exchange_code,
+                    i.ticker, i.instrument_name, i.instrument_type
+                ORDER BY instrument
+            """, (list(allowed_types),))
 
-                HAVING COUNT(*) > 0
+            for row in cur.fetchall():
+                (instrument_id, exchange_id, exchange_code, ticker,
+                 instrument_name, instrument_type, total_rows,
+                 first_date, last_date) = row
 
-                ORDER BY instrument;
-            """, (instrument_type,))
+                actual_category = (
+                    "indices" if instrument_type == "INDEX"
+                    else "stocks" if instrument_type == "EQUITY"
+                    else "commodities"
+                )
+                item = inventory[actual_category].get(instrument_id)
 
-            rows = cur.fetchall()
-
-            for (
-                instrument_id,
-                exchange_id,
-                exchange_code,
-                ticker,
-                instrument_name,
-                total_rows,
-                first_date,
-                last_date
-            ) in rows:
-
-                # -------------------------------------------------
-                # INITIALIZE INSTRUMENT
-                # -------------------------------------------------
-
-                if instrument_id not in inventory[category]:
-
+                if item is None:
                     item = {
                         "id": instrument_id,
                         "exchange_id": exchange_id,
                         "exchange": exchange_code,
-                        "instrument": instrument_name
+                        "instrument": instrument_name,
                     }
-
-                    # Initialize all timeframe statistics.
                     for tf in timeframes:
                         item[tf] = {
                             "count": 0,
                             "start_year": None,
-                            "end_year": None
+                            "end_year": None,
+                            "first_date": None,
+                            "latest_date": None,
                         }
 
-                    # -------------------------------------------------
-                    # COMMODITY INFORMATION
-                    # -------------------------------------------------
-                    # Example ticker:
-                    # GOLDPETAL-31DEC2026-FUT
-                    #
-                    # Commodity: GOLDPETAL
-                    # Contract: GOLDPETAL DEC FUT
-                    # Expiry: 31DEC2026
-                    # -------------------------------------------------
-
-                    if category == "commodities":
-
-                        ticker = str(ticker or "").strip().upper()
-
-                        # Extract expiry from the ticker.
+                    if actual_category == "commodities":
+                        ticker_upper = str(ticker or "").strip().upper()
+                        match = re.search(r"-(\d{2}[A-Z]{3}\d{4})-FUT$", ticker_upper)
                         expiry = None
-
-                        import re
-
-                        match = re.search(
-                            r"-(\d{2}[A-Z]{3}\d{4})-FUT$",
-                            ticker
-                        )
-
                         if match:
                             expiry_code = match.group(1)
-
                             try:
-                                from datetime import datetime
-
                                 expiry = datetime.strptime(
-                                    expiry_code,
-                                    "%d%b%Y"
+                                    expiry_code, "%d%b%Y"
                                 ).strftime("%Y-%m-%d")
-
                             except ValueError:
                                 expiry = expiry_code
 
-                        # Remove expiry and FUT suffix to get commodity name.
                         commodity = re.sub(
-                            r"-\d{2}[A-Z]{3}\d{4}-FUT$",
-                            "",
-                            ticker
+                            r"-\d{2}[A-Z]{3}\d{4}-FUT$", "", ticker_upper
                         )
+                        item.update({
+                            "commodity": commodity,
+                            "contract": instrument_name,
+                            "expiry": expiry,
+                        })
 
-                        item["commodity"] = commodity
-                        item["contract"] = instrument_name
-                        item["expiry"] = expiry
-
-                    inventory[category][instrument_id] = item
-
-                # -------------------------------------------------
-                # UPDATE TIMEFRAME STATISTICS
-                # -------------------------------------------------
-
-                item = inventory[category][instrument_id]
+                    inventory[actual_category][instrument_id] = item
 
                 item[timeframe] = {
-                    "count": total_rows,
+                    "count": int(total_rows or 0),
                     "start_year": first_date.year if first_date else None,
-                    "end_year": last_date.year if last_date else None
+                    "end_year": last_date.year if last_date else None,
+                    "first_date": first_date.strftime("%d-%m-%Y") if first_date else None,
+                    "latest_date": last_date.strftime("%d-%m-%Y") if last_date else None,
                 }
 
-    # -------------------------------------------------
-    # RETURN SORTED INVENTORY
-    # -------------------------------------------------
-
     return {
-        "indices": sorted(
-            inventory["indices"].values(),
-            key=lambda x: x["instrument"]
-        ),
-
-        "stocks": sorted(
-            inventory["stocks"].values(),
-            key=lambda x: x["instrument"]
-        ),
-
+        "indices": sorted(inventory["indices"].values(), key=lambda x: x["instrument"]),
+        "stocks": sorted(inventory["stocks"].values(), key=lambda x: x["instrument"]),
         "commodities": sorted(
             inventory["commodities"].values(),
-            key=lambda x: (
-                x["commodity"],
-                x["expiry"] or ""
-            )
-        )
+            key=lambda x: (x["commodity"], x["expiry"] or "")
+        ),
     }
+
 
 def get_database_stats():
     conn = psycopg2.connect(**DB)
@@ -2020,17 +1899,15 @@ def get_database_stats():
                             child_total
                         ) = child
 
-                        # Exact row count for partition
-                        cur.execute(
-                            sql.SQL(
-                                "SELECT COUNT(*) FROM {}.{}"
-                            ).format(
-                                sql.Identifier("public"),
-                                sql.Identifier(child_name)
-                            )
-                        )
-
-                        child_row_count = cur.fetchone()[0]
+                        # Fast planner estimate: avoid a full COUNT(*) scan
+                        # over every monthly partition during a monitor refresh.
+                        cur.execute("""
+                            SELECT GREATEST(c.reltuples, 0)::bigint
+                            FROM pg_class c
+                            JOIN pg_namespace n ON n.oid = c.relnamespace
+                            WHERE n.nspname = 'public' AND c.relname = %s
+                        """, (child_name,))
+                        child_row_count = int(cur.fetchone()[0] or 0)
 
                         estimated_rows += child_row_count
                         data_bytes += child_data
@@ -2048,17 +1925,13 @@ def get_database_stats():
 
                 else:
 
-                    # Exact row count for normal table
-                    cur.execute(
-                        sql.SQL(
-                            "SELECT COUNT(*) FROM {}.{}"
-                        ).format(
-                            sql.Identifier("public"),
-                            sql.Identifier(parent_name)
-                        )
-                    )
-
-                    estimated_rows = cur.fetchone()[0]
+                    # Fast planner estimate for the storage overview.
+                    cur.execute("""
+                        SELECT GREATEST(reltuples, 0)::bigint
+                        FROM pg_class
+                        WHERE oid = %s
+                    """, (parent_oid,))
+                    estimated_rows = int(cur.fetchone()[0] or 0)
 
                 tables.append({
                     "table": parent_name,
@@ -2085,6 +1958,28 @@ def get_database_stats():
 
     finally:
         conn.close()
+
+
+
+# Database monitor cache. A normal tab revisit reuses recent results; the
+# Refresh Statistics button can call /db-stats?refresh=1 to force recalculation.
+_DB_STATS_CACHE = {"created": 0.0, "data": None}
+_DB_STATS_CACHE_TTL = 60.0
+_DB_STATS_CACHE_LOCK = __import__("threading").Lock()
+
+
+def get_cached_database_stats(force_refresh=False):
+    now = time.monotonic()
+    with _DB_STATS_CACHE_LOCK:
+        cached = _DB_STATS_CACHE["data"]
+        age = now - _DB_STATS_CACHE["created"]
+        if not force_refresh and cached is not None and age < _DB_STATS_CACHE_TTL:
+            return cached
+
+        stats = get_database_stats()
+        _DB_STATS_CACHE["data"] = stats
+        _DB_STATS_CACHE["created"] = time.monotonic()
+        return stats
 
 
 class H(SimpleHTTPRequestHandler):
@@ -2126,7 +2021,7 @@ class H(SimpleHTTPRequestHandler):
         # --------------------------------
         if u.path == "/db-stats":
             try:
-                stats = get_database_stats()
+                stats = get_cached_database_stats(force_refresh=q.get("refresh", ["0"])[0] == "1")
                 self.send_json(stats)
 
             except Exception as e:
