@@ -805,10 +805,51 @@ def fetch_commodity(
     skip_existing=None,
 ):
 
-    interval = str(interval)
+    interval = str(interval).strip().lower()
+
+    # --------------------------------------------------------
+    # DAILY COMMODITY DATA
+    # --------------------------------------------------------
+
+    if interval in ("1d", "d", "day", "daily"):
+
+        if skip_existing and skip_existing(
+            pd.Timestamp(start).date(),
+            pd.Timestamp(end).date()
+        ):
+            print(
+                f"{start} to {end}: "
+                "SKIPPED — already in PostgreSQL"
+            )
+            return _combine_frames([])
+
+        body = {
+            "securityId": str(security_id_value),
+            "exchangeSegment": "MCX_COMM",
+            "instrument": "FUTCOM",
+            "expiryCode": 1,
+            "oi": True,
+            "fromDate": str(start),
+            "toDate": (
+                pd.Timestamp(end).date()
+                + timedelta(days=1)
+            ).strftime("%Y-%m-%d"),
+        }
+
+        print(
+            f"\nDownloading COMMODITY DAILY {ticker} | "
+            f"{start} to {end}"
+        )
+
+        payload = _post(HIST_URL, body)
+
+        return _frame(payload)
+
+    # --------------------------------------------------------
+    # INTRADAY COMMODITY DATA
+    # --------------------------------------------------------
 
     if interval not in INTRADAY_INTERVALS:
-
         raise DhanError(
             f"Unsupported commodity interval: {interval}"
         )
