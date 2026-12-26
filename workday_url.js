@@ -34,11 +34,22 @@ function formatInventoryCell(data) {
         return `<span class="zero-value">—</span>`;
     }
 
-    const count = data.count.toLocaleString("en-IN");
-
-    return `${count} <span style="color:#829188;font-size:10px;">
-        (${data.start_year}–${data.end_year})
-    </span>`;
+    const count = Number(data.count).toLocaleString("en-IN");
+    const formatDate = value => {
+        if (!value) return "";
+        const raw = String(value);
+        if (/^\\d{2}-\\d{2}-\\d{4}$/.test(raw)) return raw;
+        const date = new Date(raw);
+        return Number.isNaN(date.getTime())
+            ? raw
+            : `${String(date.getDate()).padStart(2, "0")}-${String(date.getMonth() + 1).padStart(2, "0")}-${date.getFullYear()}`;
+    };
+    const firstDate = formatDate(data.first_date || data.start_date || data.min_date);
+    const latestDate = formatDate(data.latest_date || data.end_date || data.max_date);
+    const range = firstDate && latestDate
+        ? `${firstDate} - ${latestDate}`
+        : (data.start_year && data.end_year ? `${data.start_year} - ${data.end_year}` : "");
+    return `${count}${range ? ` <span class="inventory-date-range">(${range})</span>` : ""}`;
 }
 
 function formatBytes(bytes) {
