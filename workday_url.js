@@ -205,16 +205,13 @@ async function loadDatabaseStats(force = false) {
         const storageBody = document.getElementById("db-table-body");
 
         status.className = "status";
-        status.textContent = "Fetching database statistics...";
+        status.textContent = "Refreshing statistics...";
 
-        storageBody.innerHTML = `
-        <tr>
-            <td colspan="5">Loading...</td>
-        </tr>
-    `;
-
-        document.getElementById("db-commodity-inventory").innerHTML =
-            `<tr><td colspan="10">Loading commodity inventory...</td></tr>`;
+        const panel = document.getElementById("panelDatabase");
+        const button = document.getElementById("db-refresh");
+        panel.classList.add("db-busy");
+        button.disabled = true;
+        button.textContent = "Refreshing...";
 
         try {
 
@@ -379,15 +376,18 @@ async function loadDatabaseStats(force = false) {
             status.className = "status err";
             status.textContent = "Error: " + error.message;
 
-            storageBody.innerHTML = `
-            <tr>
-                <td colspan="5">
-                    Failed to load database statistics.
-                </td>
-            </tr>
-        `;
-            dbStatsLoaded = false;
+            // Keep the last good data. Only replace "Loading..." placeholders.
+            if (!dbStatsLoaded) {
+                panel.querySelectorAll("tbody").forEach(body => {
+                    body.innerHTML = `<tr><td colspan="11" class="db-empty">Could not load. Press Refresh statistics to retry.</td></tr>`;
+                });
+                ["db-name", "db-tables", "db-size"].forEach(id =>
+                    document.getElementById(id).textContent = "-");
+            }
         } finally {
+            panel.classList.remove("db-busy");
+            button.disabled = false;
+            button.textContent = "Refresh statistics";
             dbStatsRequest = null;
         }
     })();
